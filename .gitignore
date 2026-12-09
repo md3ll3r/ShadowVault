@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# ShadowVault runtime data, logs, and disk images
+.shadowvault_data/
+*.svimg
+*.svimg.part
+*.svimg.json
+*.svdisk/
+*.img
+*.raw
+*.wim
+*.iso
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
