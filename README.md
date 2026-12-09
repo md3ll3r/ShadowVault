@@ -5,10 +5,10 @@ ShadowVault is a native Windows PC disk/volume imaging application powered by th
 ## Features
 
 - **Hot Live Imaging via VSS**: Creates a point-in-time `ClientAccessible` shadow copy (`Win32_ShadowCopy`) of the live source volume, reads raw sectors directly from `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` via Win32 `CreateFileW`, and guarantees snapshot cleanup even if cancelled or interrupted.
-- **Compressed, Sparse-Aware `.svimg` Format**:
-  - 4 MiB chunked streaming architecture.
-  - Automatic zero-block skipping (`FLAG_ZERO_SPARSE`) for fast imaging and smaller archives.
-  - Configurable zlib compression (`none`, `fast`, `balanced`, `maximum`).
+- **Multi-Threaded Zstd/Zlib Compression + Incremental & Differential Chains**:
+  - 4 MiB chunked streaming with 12-core parallel `zstd` (Python 3.14 built-in) or `zlib` compression.
+  - **Incremental & Differential Backups**: Saves a lightweight SHA-256 chunk index (`.svimg.idx`) and writes only changed blocks (`FLAG_UNCHANGED_REF`) for fast daily backups, with transparent chain-aware verification, extraction, restore, and retention pruning.
+  - **NTFS Bitmap & Volatile Exclusions**: Uses `FSCTL_GET_VOLUME_BITMAP` + `FSCTL_GET_RETRIEVAL_POINTERS` to skip unallocated free space, `pagefile.sys` / `hiberfil.sys` / `swapfile.sys`, and optionally large Temp/Recycle Bin files.
   - Per-chunk CRC32 + full-stream SHA-256 checksums saved in a human-readable `.svimg.json` manifest.
 - **Scheduled Backups**: Native **Windows Task Scheduler** integration (`\ShadowVault\<JobName>`) supporting `DAILY`, `WEEKLY`, `MONTHLY`, and `ONSTART` schedules with automatic retention pruning (`--keep N`).
 - **Restore & Extract**:
@@ -46,8 +46,12 @@ python -m shadowvault
 # List drives and VSS readiness
 python -m shadowvault drives
 
-# Create a hot VSS backup of C: onto D:\Backups (keep newest 5, verify after)
-python -m shadowvault backup --source C: --dest D:\Backups --compression balanced --keep 5 --verify
+# Create a hot VSS backup (full, incremental, or differential) with zstd compression
+python -m shadowvault backup --source C: --dest D:\Backups --type full --compression zstd-balanced --keep 5 --verify
+python -m shadowvault backup --source C: --dest D:\Backups --type incremental --compression zstd-balanced
+
+# Inspect an incremental/differential backup chain
+python -m shadowvault chain --image D:\Backups\C_OS_incr_20261209_213000.svimg
 
 # Verify an existing image
 python -m shadowvault verify --image D:\Backups\C_Windows_20261208_220500.svimg

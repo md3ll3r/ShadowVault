@@ -35,7 +35,8 @@ class ScheduledBackupJob:
     start_time: str = "02:00"  # HH:MM (24-hour)
     day_of_week: str = "SUN"  # for WEEKLY
     day_of_month: int = 1  # for MONTHLY
-    compression: str = "balanced"
+    compression: str = "zstd-balanced"
+    backup_type: str = "incremental"  # full | incremental | differential
     keep_count: int = 5
     verify_after: bool = False
     enabled: bool = True
@@ -124,6 +125,7 @@ class TaskSchedulerManager:
             f'"{python_exe}" -m shadowvault backup '
             f'--source "{job.source_drive}" '
             f'--dest "{job.dest_dir}" '
+            f'--type {job.backup_type} '
             f'--compression {job.compression}{keep_flag}{verify_flag} '
             f'>> "{log_file}" 2>&1\r\n'
         )

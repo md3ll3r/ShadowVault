@@ -46,6 +46,10 @@ FLAG_RAW = 0
 FLAG_ZLIB = 1
 FLAG_ZERO_SPARSE = 2
 FLAG_ZSTD = 3
+FLAG_UNCHANGED_REF = 4  # Block unchanged vs parent image (incremental/differential)
+
+BACKUP_TYPES = ("full", "incremental", "differential")
+CHUNK_HASH_SIZE = 32  # SHA-256 per chunk stored in .svimg.idx
 
 # Maps compression preset name -> (codec, level)
 COMPRESSION_PRESETS: Dict[str, Tuple[str, int]] = {
@@ -127,6 +131,10 @@ class ImageManifest:
     disk_layout: Dict[str, Any] = field(default_factory=dict)
     bitmap_skipped_chunks: int = 0
     worker_threads: int = 1
+    backup_type: str = "full"  # full | incremental | differential
+    parent_image: str = ""  # relative filename of direct parent .svimg
+    base_full_image: str = ""  # relative filename of root full .svimg
+    unchanged_chunks: int = 0
 
     @property
     def compression_ratio(self) -> float:
@@ -150,6 +158,84 @@ def manifest_path_for(image_path: Path) -> Path:
     if p.name.endswith(".svimg.json"):
         return p
     return Path(f"{p}.json")
+
+
+def index_path_for(image_path: Path) -> Path:
+    """Return the companion .svimg.idx chunk-hash index path for an .svimg file."""
+    return Path(f"{Path(image_path)}.idx")
+
+
+def load_chunk_index(image_path: Path) -> Optional[bytes]:
+    """Load the flat 32-byte-per-chunk SHA-256 index for `image_path`, or None if missing."""
+    idx_path = index_path_for(image_path)
+    if not idx_path.exists():
+        return None
+    data = idx_path.read_bytes()
+    if len(data) % CHUNK_HASH_SIZE != 0:
+        return None
+    return data
+
+
+def resolve_backup_chain(image_path: Path) -> List[Path]:
+    """Resolve `[root_full, ..., parent, image_path]` for incremental/differential chains."""
+    chain: List[Path] = []
+    seen: set[Path] = set()
+    curr = Path(image_path).resolve()
+
+    while True:
+        if curr in seen:
+            raise ImageCorruptError(f"Circular parent reference detected in backup chain at {curr}")
+        if not curr.exists():
+            raise FileNotFoundError(f"Missing image in backup chain: {curr}")
+        seen.add(curr)
+        chain.append(curr)
+
+        mpath = manifest_path_for(curr)
+        if not mpath.exists():
+            break
+        manifest = ImageManifest.from_file(curr)
+        if manifest.backup_type == "full" or not manifest.parent_image:
+            break
+        curr = (curr.parent / manifest.parent_image).resolve()
+
+    chain.reverse()
+    return chain
+
+
+def find_latest_parent_image(
+    dest_dir: Path, source_drive: str, backup_type: str
+) -> Optional[Tuple[Path, ImageManifest]]:
+    """Find the newest valid parent `.svimg` (with `.idx`) for incremental/differential backup."""
+    btype = backup_type.lower().strip()
+    if btype == "full":
+        return None
+    prefix = f"{normalize_drive_letter(source_drive)[0]}_"
+    dest_dir = Path(dest_dir)
+    if not dest_dir.exists():
+        return None
+
+    candidates = sorted(
+        (p for p in dest_dir.glob(f"{prefix}*.svimg") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for cand in candidates:
+        mpath = manifest_path_for(cand)
+        if not mpath.exists() or not index_path_for(cand).exists():
+            continue
+        try:
+            m = ImageManifest.from_file(cand)
+        except Exception:
+            continue
+        if btype == "differential" and m.backup_type != "full":
+            continue
+        # Ensure parent chain is intact
+        try:
+            resolve_backup_chain(cand)
+        except Exception:
+            continue
+        return cand, m
+    return None
 
 
 class Win32RawReader:
@@ -274,28 +360,42 @@ def _resolve_codec(compression: str) -> Tuple[str, str, int]:
 
 
 def _compress_chunk_worker(
-    chunk_index: int, raw_chunk: bytes, codec: str, level: int
-) -> Tuple[int, int, int, int, bytes, bool]:
-    """Compress & CRC32 a single chunk on a worker thread (releases GIL in C)."""
+    chunk_index: int,
+    raw_chunk: bytes,
+    codec: str,
+    level: int,
+    parent_hash: Optional[bytes] = None,
+) -> Tuple[int, int, int, int, bytes, bool, bool, bytes]:
+    """Hash, diff against parent, CRC32, and compress a single chunk on a worker thread."""
     raw_len = len(raw_chunk)
+    chunk_digest = hashlib.sha256(raw_chunk).digest()
+
     if _is_all_zero(raw_chunk):
         crc = _ZERO_CRC_4M if raw_len == DEFAULT_CHUNK_SIZE else (zlib.crc32(raw_chunk) & 0xFFFFFFFF)
-        return chunk_index, raw_len, FLAG_ZERO_SPARSE, crc, b"", True
+        if parent_hash is not None and chunk_digest == parent_hash:
+            return chunk_index, raw_len, FLAG_UNCHANGED_REF, crc, b"", False, True, chunk_digest
+        return chunk_index, raw_len, FLAG_ZERO_SPARSE, crc, b"", True, False, chunk_digest
 
     crc = zlib.crc32(raw_chunk) & 0xFFFFFFFF
+    if parent_hash is not None and chunk_digest == parent_hash:
+        return chunk_index, raw_len, FLAG_UNCHANGED_REF, crc, b"", False, True, chunk_digest
+
     if codec == "zstd" and _zstd is not None:
         compressed = _zstd.compress(raw_chunk, level=level)
         if len(compressed) < raw_len:
-            return chunk_index, raw_len, FLAG_ZSTD, crc, compressed, False
-        return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False
+            return chunk_index, raw_len, FLAG_ZSTD, crc, compressed, False, False, chunk_digest
+        return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False, False, chunk_digest
 
     if codec == "zlib" and level > 0:
         compressed = zlib.compress(raw_chunk, level=level)
         if len(compressed) < raw_len:
-            return chunk_index, raw_len, FLAG_ZLIB, crc, compressed, False
-        return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False
+            return chunk_index, raw_len, FLAG_ZLIB, crc, compressed, False, False, chunk_digest
+        return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False, False, chunk_digest
 
-    return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False
+    return chunk_index, raw_len, FLAG_RAW, crc, raw_chunk, False, False, chunk_digest
+
+
+_ZERO_SHA256_4M = hashlib.sha256(_ZERO_4M).digest()
 
 
 def _zero_chunk_bytes(size: int) -> bytes:
@@ -320,14 +420,39 @@ def write_image_from_stream(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     workers: Optional[int] = None,
     volume_bitmap: Optional[VolumeBitmap] = None,
+    backup_type: str = "full",
+    parent_image_path: Optional[Path] = None,
     min_free_gb: float = 0.0,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[ImageProgress], None]] = None,
 ) -> ImageManifest:
     """Stream raw bytes from `reader` into a multi-threaded compressed `.svimg` archive."""
     comp_key, codec, comp_level = _resolve_codec(compression)
+    btype = backup_type.lower().strip()
+    if btype not in BACKUP_TYPES:
+        raise ValueError(f"Unsupported backup_type {backup_type!r}; choose from {BACKUP_TYPES}.")
+
+    parent_index: Optional[bytes] = None
+    parent_rel_name = ""
+    base_full_name = ""
+    if btype in ("incremental", "differential") and parent_image_path is not None:
+        parent_image_path = Path(parent_image_path)
+        parent_index = load_chunk_index(parent_image_path)
+        if parent_index is not None:
+            parent_rel_name = parent_image_path.name
+            pm = ImageManifest.from_file(parent_image_path) if manifest_path_for(parent_image_path).exists() else None
+            if pm and pm.base_full_image:
+                base_full_name = pm.base_full_image
+            else:
+                base_full_name = parent_image_path.name
+        else:
+            logger.warning("Parent chunk index missing for %s; falling back to full backup.", parent_image_path)
+            btype = "full"
+    elif btype in ("incremental", "differential"):
+        btype = "full"
+
     num_workers = workers if (workers is not None and workers > 0) else max(1, min(os.cpu_count() or 4, 16))
-    if codec == "none":
+    if codec == "none" and parent_index is None:
         num_workers = 1
 
     output_path = Path(output_path)
@@ -339,7 +464,7 @@ def write_image_from_stream(
     hostname = socket.gethostname()
 
     header_meta = {
-        "format_version": "1.1",
+        "format_version": "1.2",
         "created_at": created_at,
         "hostname": hostname,
         "source_drive": source_drive,
@@ -351,20 +476,33 @@ def write_image_from_stream(
         "chunk_size": chunk_size,
         "compression": comp_key,
         "bitmap_enabled": volume_bitmap is not None,
+        "backup_type": btype,
+        "parent_image": parent_rel_name,
+        "base_full_image": base_full_name,
     }
     header_bytes = json.dumps(header_meta, separators=(",", ":")).encode("utf-8")
 
     sha256 = hashlib.sha256()
+    chunk_hashes = bytearray()
     bytes_read_total = 0
     bytes_committed = 0
     bytes_written = 0
     zero_bytes_skipped = 0
     chunk_index = 0
     zero_chunks = 0
+    unchanged_chunks = 0
     bitmap_skipped_chunks = 0
     last_emit = 0.0
     last_space_check = 0.0
     max_in_flight = max(2, num_workers * 2)
+
+    def _parent_hash_for(idx: int) -> Optional[bytes]:
+        if parent_index is None:
+            return None
+        off = idx * CHUNK_HASH_SIZE
+        if off + CHUNK_HASH_SIZE <= len(parent_index):
+            return parent_index[off : off + CHUNK_HASH_SIZE]
+        return None
 
     def _skip_reader(n: int) -> None:
         if hasattr(reader, "skip"):
@@ -375,10 +513,14 @@ def write_image_from_stream(
             reader.read(n)
 
     def _drain_one(out_f: BinaryIO, pending: Deque[Future]) -> None:
-        nonlocal bytes_committed, bytes_written, zero_chunks, zero_bytes_skipped, last_emit
-        idx, raw_len, flags, crc, payload, is_zero = pending.popleft().result()
+        nonlocal bytes_committed, bytes_written, zero_chunks, unchanged_chunks, zero_bytes_skipped, last_emit
+        idx, raw_len, flags, crc, payload, is_zero, is_unchanged, digest = pending.popleft().result()
+        chunk_hashes.extend(digest)
         if is_zero:
             zero_chunks += 1
+            zero_bytes_skipped += raw_len
+        if is_unchanged:
+            unchanged_chunks += 1
             zero_bytes_skipped += raw_len
         chunk_hdr = struct.pack(CHUNK_HEADER_FMT, idx, raw_len, len(payload), flags, crc)
         out_f.write(chunk_hdr)
@@ -398,7 +540,7 @@ def write_image_from_stream(
             )
             progress_cb(
                 ImageProgress(
-                    phase=f"Imaging Volume ({comp_key}, {num_workers}T)",
+                    phase=f"Imaging ({btype.title()}, {comp_key}, {num_workers}T)",
                     bytes_processed=bytes_committed,
                     total_bytes=max(total_size, bytes_committed),
                     bytes_written=bytes_written,
@@ -423,7 +565,6 @@ def write_image_from_stream(
                     if cancel_event and cancel_event.is_set():
                         raise ImageCancelledError("Imaging cancelled by user.")
 
-                    # Optional low-space auto-pruning during backup
                     if min_free_gb > 0 and (time.monotonic() - last_space_check >= 5.0):
                         _enforce_free_space_threshold(output_path.parent, source_drive, min_free_gb)
                         last_space_check = time.monotonic()
@@ -432,8 +573,8 @@ def write_image_from_stream(
                     if total_size > 0 and remaining <= 0:
                         break
                     to_read = min(chunk_size, remaining) if total_size > 0 else chunk_size
+                    phash = _parent_hash_for(chunk_index)
 
-                    # Intelligent NTFS Bitmap Skip: never read unallocated free space from disk
                     if volume_bitmap is not None and not volume_bitmap.is_range_allocated(
                         bytes_read_total, to_read
                     ):
@@ -441,8 +582,12 @@ def write_image_from_stream(
                         zbytes = _zero_chunk_bytes(to_read)
                         sha256.update(zbytes)
                         zcrc = _ZERO_CRC_4M if to_read == DEFAULT_CHUNK_SIZE else (zlib.crc32(zbytes) & 0xFFFFFFFF)
+                        zhash = _ZERO_SHA256_4M if to_read == DEFAULT_CHUNK_SIZE else hashlib.sha256(zbytes).digest()
                         f_zero: Future = Future()
-                        f_zero.set_result((chunk_index, to_read, FLAG_ZERO_SPARSE, zcrc, b"", True))
+                        if phash is not None and zhash == phash:
+                            f_zero.set_result((chunk_index, to_read, FLAG_UNCHANGED_REF, zcrc, b"", False, True, zhash))
+                        else:
+                            f_zero.set_result((chunk_index, to_read, FLAG_ZERO_SPARSE, zcrc, b"", True, False, zhash))
                         pending.append(f_zero)
                         bitmap_skipped_chunks += 1
                         bytes_read_total += to_read
@@ -452,7 +597,7 @@ def write_image_from_stream(
                         if not raw_chunk:
                             break
                         sha256.update(raw_chunk)
-                        fut = pool.submit(_compress_chunk_worker, chunk_index, raw_chunk, codec, comp_level)
+                        fut = pool.submit(_compress_chunk_worker, chunk_index, raw_chunk, codec, comp_level, phash)
                         pending.append(fut)
                         bytes_read_total += len(raw_chunk)
                         chunk_index += 1
@@ -476,8 +621,9 @@ def write_image_from_stream(
         raise
 
     duration = max(0.001, time.monotonic() - start_time)
+    index_path_for(output_path).write_bytes(bytes(chunk_hashes))
     manifest = ImageManifest(
-        format_version="1.1",
+        format_version="1.2",
         image_file=output_path.name,
         created_at=created_at,
         hostname=hostname,
@@ -498,6 +644,10 @@ def write_image_from_stream(
         disk_layout=disk_layout or {},
         bitmap_skipped_chunks=bitmap_skipped_chunks,
         worker_threads=num_workers,
+        backup_type=btype,
+        parent_image=parent_rel_name,
+        base_full_image=base_full_name or output_path.name,
+        unchanged_chunks=unchanged_chunks,
     )
     manifest_path = manifest_path_for(output_path)
     manifest_path.write_text(json.dumps(manifest.to_dict(), indent=2), encoding="utf-8")
@@ -553,8 +703,48 @@ def read_image_header(fp: BinaryIO) -> dict:
         raise ImageCorruptError(f"Corrupt image header JSON: {exc}") from exc
 
 
+def _decode_chunk_payload(chunk_index: int, raw_len: int, flags: int, expected_crc: int, payload: bytes) -> bytes:
+    if flags == FLAG_ZERO_SPARSE:
+        raw_data = _zero_chunk_bytes(raw_len)
+    elif flags == FLAG_RAW:
+        raw_data = payload
+    elif flags == FLAG_ZLIB:
+        try:
+            raw_data = zlib.decompress(payload)
+        except zlib.error as exc:
+            raise ImageCorruptError(f"Zlib decompression failed at chunk {chunk_index}: {exc}") from exc
+    elif flags == FLAG_ZSTD:
+        if _zstd is None:
+            raise ImageCorruptError(
+                "This image uses Zstandard (zstd) compression, which requires Python 3.14+."
+            )
+        try:
+            raw_data = _zstd.decompress(payload)
+        except Exception as exc:
+            raise ImageCorruptError(f"Zstd decompression failed at chunk {chunk_index}: {exc}") from exc
+    else:
+        raise ImageCorruptError(f"Unknown chunk flag {flags} at chunk {chunk_index}.")
+
+    if len(raw_data) != raw_len:
+        raise ImageCorruptError(
+            f"Chunk {chunk_index} size mismatch: expected {raw_len}, got {len(raw_data)}."
+        )
+
+    actual_crc = (
+        _ZERO_CRC_4M
+        if (flags == FLAG_ZERO_SPARSE and raw_len == DEFAULT_CHUNK_SIZE)
+        else (zlib.crc32(raw_data) & 0xFFFFFFFF)
+    )
+    if actual_crc != expected_crc:
+        raise ImageCorruptError(
+            f"CRC32 mismatch at chunk {chunk_index}: "
+            f"expected {expected_crc:#010x}, got {actual_crc:#010x}."
+        )
+    return raw_data
+
+
 def iter_image_chunks(fp: BinaryIO):
-    """Yield `(chunk_index, raw_bytes)` from an open `.svimg` file after header."""
+    """Yield `(chunk_index, raw_bytes)` from an open standalone Full `.svimg` file."""
     expected_index = 0
     while True:
         hdr_raw = fp.read(CHUNK_HEADER_SIZE)
@@ -569,52 +759,106 @@ def iter_image_chunks(fp: BinaryIO):
             raise ImageCorruptError(
                 f"Chunk sequence mismatch: expected {expected_index}, got {chunk_index}."
             )
+        if flags == FLAG_UNCHANGED_REF:
+            raise ImageCorruptError(
+                f"Chunk {chunk_index} is an incremental reference; use iter_chain_chunks()."
+            )
         payload = fp.read(stored_len) if stored_len > 0 else b""
         if len(payload) < stored_len:
             raise ImageCorruptError(f"Truncated chunk payload at chunk {chunk_index}.")
-
-        if flags == FLAG_ZERO_SPARSE:
-            raw_data = _zero_chunk_bytes(raw_len)
-        elif flags == FLAG_RAW:
-            raw_data = payload
-        elif flags == FLAG_ZLIB:
-            try:
-                raw_data = zlib.decompress(payload)
-            except zlib.error as exc:
-                raise ImageCorruptError(
-                    f"Zlib decompression failed at chunk {chunk_index}: {exc}"
-                ) from exc
-        elif flags == FLAG_ZSTD:
-            if _zstd is None:
-                raise ImageCorruptError(
-                    "This image uses Zstandard (zstd) compression, which requires Python 3.14+."
-                )
-            try:
-                raw_data = _zstd.decompress(payload)
-            except Exception as exc:
-                raise ImageCorruptError(
-                    f"Zstd decompression failed at chunk {chunk_index}: {exc}"
-                ) from exc
-        else:
-            raise ImageCorruptError(f"Unknown chunk flag {flags} at chunk {chunk_index}.")
-
-        if len(raw_data) != raw_len:
-            raise ImageCorruptError(
-                f"Chunk {chunk_index} size mismatch: expected {raw_len}, got {len(raw_data)}."
-            )
-
-        actual_crc = (
-            _ZERO_CRC_4M
-            if (flags == FLAG_ZERO_SPARSE and raw_len == DEFAULT_CHUNK_SIZE)
-            else (zlib.crc32(raw_data) & 0xFFFFFFFF)
-        )
-        if actual_crc != expected_crc:
-            raise ImageCorruptError(
-                f"CRC32 mismatch at chunk {chunk_index}: "
-                f"expected {expected_crc:#010x}, got {actual_crc:#010x}."
-            )
-        yield chunk_index, raw_data
+        yield chunk_index, _decode_chunk_payload(chunk_index, raw_len, flags, expected_crc, payload)
         expected_index += 1
+
+
+def iter_chain_chunks(image_path: Path):
+    """Yield `(chunk_index, raw_bytes)` transparently across a Full, Differential, or Incremental chain."""
+    chain = resolve_backup_chain(Path(image_path))
+    if len(chain) == 1:
+        with open(chain[0], "rb", buffering=8 * 1024 * 1024) as fp:
+            read_image_header(fp)
+            yield from iter_image_chunks(fp)
+        return
+
+    fps = [open(p, "rb", buffering=4 * 1024 * 1024) for p in chain]
+    try:
+        for fp in fps:
+            read_image_header(fp)
+
+        expected_index = 0
+        while True:
+            # Read chunk headers in lockstep across all images in the chain
+            entries = []
+            eof_leaf = False
+            for level_idx, fp in enumerate(fps):
+                hdr_raw = fp.read(CHUNK_HEADER_SIZE)
+                if not hdr_raw:
+                    if level_idx == len(fps) - 1:
+                        eof_leaf = True
+                        break
+                    entries.append(None)
+                    continue
+                if len(hdr_raw) < CHUNK_HEADER_SIZE:
+                    raise ImageCorruptError(f"Truncated chunk header at chunk {expected_index} in {chain[level_idx].name}.")
+                chunk_index, raw_len, stored_len, flags, expected_crc = struct.unpack(
+                    CHUNK_HEADER_FMT, hdr_raw
+                )
+                if chunk_index != expected_index:
+                    raise ImageCorruptError(
+                        f"Chunk sequence mismatch in {chain[level_idx].name}: expected {expected_index}, got {chunk_index}."
+                    )
+                entries.append((chunk_index, raw_len, stored_len, flags, expected_crc))
+
+            if eof_leaf:
+                break
+
+            # Find the newest layer in the chain that holds concrete data (not FLAG_UNCHANGED_REF)
+            chosen_level = -1
+            for level_idx in range(len(fps) - 1, -1, -1):
+                ent = entries[level_idx]
+                if ent is not None and ent[3] != FLAG_UNCHANGED_REF:
+                    chosen_level = level_idx
+                    break
+            if chosen_level < 0:
+                raise ImageCorruptError(
+                    f"Chunk {expected_index} has no concrete data in backup chain {[p.name for p in chain]}."
+                )
+
+            chosen_payload = b""
+            for level_idx, fp in enumerate(fps):
+                ent = entries[level_idx]
+                if ent is None:
+                    continue
+                stored_len = ent[2]
+                if level_idx == chosen_level:
+                    chosen_payload = fp.read(stored_len) if stored_len > 0 else b""
+                    if len(chosen_payload) < stored_len:
+                        raise ImageCorruptError(f"Truncated payload at chunk {expected_index} in {chain[level_idx].name}.")
+                elif stored_len > 0:
+                    fp.seek(stored_len, os.SEEK_CUR)
+
+            c_idx, c_raw_len, _, c_flags, c_crc = entries[chosen_level]  # type: ignore[misc]
+            raw_data = _decode_chunk_payload(c_idx, c_raw_len, c_flags, c_crc, chosen_payload)
+
+            # Verify CRC against the leaf image's recorded expected CRC too
+            leaf_crc = entries[-1][4]  # type: ignore[index]
+            actual_crc = (
+                _ZERO_CRC_4M
+                if (c_flags == FLAG_ZERO_SPARSE and c_raw_len == DEFAULT_CHUNK_SIZE)
+                else (zlib.crc32(raw_data) & 0xFFFFFFFF)
+            )
+            if actual_crc != leaf_crc:
+                raise ImageCorruptError(
+                    f"Chain CRC32 mismatch at chunk {expected_index}: leaf expects {leaf_crc:#010x}, parent gave {actual_crc:#010x}."
+                )
+
+            yield expected_index, raw_data
+            expected_index += 1
+    finally:
+        for fp in fps:
+            try:
+                fp.close()
+            except Exception:
+                pass
 
 
 def verify_image(
@@ -638,40 +882,40 @@ def verify_image(
     bytes_verified = 0
     chunks_verified = 0
 
-    with open(image_path, "rb", buffering=8 * 1024 * 1024) as fp:
-        header = read_image_header(fp)
-        total_expected = (
-            manifest.raw_size_bytes if manifest else int(header.get("expected_raw_size", 0))
-        )
-        last_emit = 0.0
-        for _, raw_chunk in iter_image_chunks(fp):
-            if cancel_event and cancel_event.is_set():
-                raise ImageCancelledError("Verification cancelled by user.")
-            sha256.update(raw_chunk)
-            bytes_verified += len(raw_chunk)
-            chunks_verified += 1
-            now = time.monotonic()
-            if progress_cb and (now - last_emit >= 0.15 or bytes_verified >= total_expected):
-                elapsed = max(0.001, now - start_time)
-                speed = bytes_verified / elapsed
-                eta = (
-                    (total_expected - bytes_verified) / speed
-                    if (speed > 0 and total_expected > bytes_verified)
-                    else 0.0
+    with open(image_path, "rb") as fp_hdr:
+        header = read_image_header(fp_hdr)
+    total_expected = (
+        manifest.raw_size_bytes if manifest else int(header.get("expected_raw_size", 0))
+    )
+    last_emit = 0.0
+    for _, raw_chunk in iter_chain_chunks(image_path):
+        if cancel_event and cancel_event.is_set():
+            raise ImageCancelledError("Verification cancelled by user.")
+        sha256.update(raw_chunk)
+        bytes_verified += len(raw_chunk)
+        chunks_verified += 1
+        now = time.monotonic()
+        if progress_cb and (now - last_emit >= 0.15 or bytes_verified >= total_expected):
+            elapsed = max(0.001, now - start_time)
+            speed = bytes_verified / elapsed
+            eta = (
+                (total_expected - bytes_verified) / speed
+                if (speed > 0 and total_expected > bytes_verified)
+                else 0.0
+            )
+            progress_cb(
+                ImageProgress(
+                    phase="Verifying Image Chain",
+                    bytes_processed=bytes_verified,
+                    total_bytes=max(total_expected, bytes_verified),
+                    bytes_written=0,
+                    zero_bytes_skipped=0,
+                    elapsed_seconds=elapsed,
+                    throughput_bps=speed,
+                    eta_seconds=eta,
                 )
-                progress_cb(
-                    ImageProgress(
-                        phase="Verifying Image",
-                        bytes_processed=bytes_verified,
-                        total_bytes=max(total_expected, bytes_verified),
-                        bytes_written=0,
-                        zero_bytes_skipped=0,
-                        elapsed_seconds=elapsed,
-                        throughput_bps=speed,
-                        eta_seconds=eta,
-                    )
-                )
-                last_emit = now
+            )
+            last_emit = now
 
     digest = sha256.hexdigest()
     if manifest:
@@ -705,11 +949,24 @@ def prune_old_images(dest_dir: Path, source_drive: str, keep_count: int) -> List
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    # Protect any image that is still referenced as a parent by a kept backup
+    kept = candidates[:keep_count]
+    protected: set[Path] = set()
+    for kp in kept:
+        try:
+            for chain_member in resolve_backup_chain(kp):
+                protected.add(chain_member.resolve())
+        except Exception:
+            protected.add(kp.resolve())
+
     removed: List[Path] = []
     for old_img in candidates[keep_count:]:
+        if old_img.resolve() in protected:
+            continue
         try:
             old_img.unlink(missing_ok=True)
             manifest_path_for(old_img).unlink(missing_ok=True)
+            index_path_for(old_img).unlink(missing_ok=True)
             removed.append(old_img)
             logger.info("Retention policy pruned old image: %s", old_img)
         except OSError as exc:
@@ -717,13 +974,14 @@ def prune_old_images(dest_dir: Path, source_drive: str, keep_count: int) -> List
     return removed
 
 
-def build_image_filename(source_drive: str, label: str = "") -> str:
-    """Create a clean timestamped filename like `C_Windows_20261208_220500.svimg`."""
+def build_image_filename(source_drive: str, label: str = "", backup_type: str = "full") -> str:
+    """Create a clean timestamped filename like `C_OS_full_20261208_220500.svimg`."""
     letter = normalize_drive_letter(source_drive)[0]
     safe_label = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in (label or "Volume")).strip("_")
-    safe_label = safe_label[:24] or "Volume"
+    safe_label = safe_label[:20] or "Volume"
+    btag = backup_type.lower()[:4] if backup_type else "full"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"{letter}_{safe_label}_{stamp}.svimg"
+    return f"{letter}_{safe_label}_{btag}_{stamp}.svimg"
 
 
 def create_hot_image(
@@ -731,6 +989,7 @@ def create_hot_image(
     dest_dir: Path,
     *,
     compression: str = DEFAULT_COMPRESSION,
+    backup_type: str = "full",
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     workers: Optional[int] = None,
     use_ntfs_bitmap: bool = True,
@@ -744,7 +1003,7 @@ def create_hot_image(
     vss_manager: Optional[VSSManager] = None,
     history_store: Optional[HistoryStore] = None,
 ) -> ImageManifest:
-    """Perform a full hot VSS volume backup to a different drive."""
+    """Perform a full, incremental, or differential hot VSS volume backup to another drive."""
     src = normalize_drive_letter(source_drive)
     dest_dir = Path(dest_dir)
     validate_backup_paths(src, dest_dir)
@@ -753,6 +1012,16 @@ def create_hot_image(
     if min_free_gb > 0:
         _enforce_free_space_threshold(dest_dir, src, min_free_gb)
 
+    effective_type = backup_type.lower().strip()
+    parent_path: Optional[Path] = None
+    if effective_type in ("incremental", "differential"):
+        found = find_latest_parent_image(dest_dir, src, effective_type)
+        if found is not None:
+            parent_path = found[0]
+        else:
+            logger.info("No previous %s parent found in %s; creating Full base image.", effective_type, dest_dir)
+            effective_type = "full"
+
     drive_info = get_drive_info(src)
     label = drive_info.label if drive_info else ""
     filesystem = drive_info.filesystem if drive_info else "NTFS"
@@ -760,7 +1029,7 @@ def create_hot_image(
     fallback_size = drive_info.total_bytes if drive_info else 0
     layout = capture_disk_layout(src)
 
-    output_path = dest_dir / build_image_filename(src, label)
+    output_path = dest_dir / build_image_filename(src, label, backup_type=effective_type)
     vss = vss_manager or VSSManager()
     history = history_store or HistoryStore()
     start_time = time.monotonic()
@@ -818,6 +1087,8 @@ def create_hot_image(
                     chunk_size=chunk_size,
                     workers=workers,
                     volume_bitmap=bitmap,
+                    backup_type=effective_type,
+                    parent_image_path=parent_path,
                     min_free_gb=min_free_gb,
                     cancel_event=cancel_event,
                     progress_cb=progress_cb,

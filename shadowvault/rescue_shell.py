@@ -24,7 +24,7 @@ def _print_progress(p: ImageProgress) -> None:
     sys.stdout.write(
         f"\r[{p.phase}] {p.percent:5.1f}% | "
         f"{format_bytes(p.bytes_processed)} / {format_bytes(p.total_bytes)} | "
-        f"{speed:5.1f} MiB/s | ETA {format_duration(p.eta_seconds)}   "
+        f"{speed:5.1f} MiB/s | Elapsed {format_duration(p.elapsed_seconds)} | ETA {format_duration(p.eta_seconds)}   "
     )
     sys.stdout.flush()
 

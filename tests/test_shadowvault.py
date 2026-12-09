@@ -40,8 +40,11 @@ from shadowvault.imager import (
     ImageCorruptError,
     ImageManifest,
     ZSTD_AVAILABLE,
+    find_latest_parent_image,
+    index_path_for,
     manifest_path_for,
     prune_old_images,
+    resolve_backup_chain,
     verify_image,
     write_image_from_stream,
 )
@@ -302,6 +305,75 @@ class TestImagingAndRestoreRoundTrip(unittest.TestCase):
         self.assertFalse(bitmap.is_range_allocated(8 * 4096, 16 * 4096))
         self.assertFalse(bitmap.is_range_allocated(32 * 4096, 8 * 4096))
         self.assertFalse(bitmap.is_range_allocated(48 * 4096, 8 * 4096))
+
+    def test_incremental_and_differential_chains_and_retention(self) -> None:
+        # 4 chunks of 64 KiB each
+        c0 = os.urandom(65536)
+        c1 = os.urandom(65536)
+        c2 = b"\x00" * 65536
+        c3 = os.urandom(65536)
+        v1 = c0 + c1 + c2 + c3
+
+        full_path = self.root / "C_OS_full_20261209_010000.svimg"
+        m_full = write_image_from_stream(
+            io.BytesIO(v1), len(v1), full_path, source_drive="C:",
+            compression="zstd-balanced" if ZSTD_AVAILABLE else "balanced",
+            chunk_size=65536, backup_type="full",
+        )
+        self.assertTrue(index_path_for(full_path).exists())
+        self.assertEqual(m_full.backup_type, "full")
+
+        # Inc1: only chunk 1 changes
+        c1_v2 = os.urandom(65536)
+        v2 = c0 + c1_v2 + c2 + c3
+        inc1_path = self.root / "C_OS_incr_20261209_020000.svimg"
+        os.utime(full_path, (1000, 1000))
+        parent_inc1 = find_latest_parent_image(self.root, "C:", "incremental")
+        self.assertIsNotNone(parent_inc1)
+        self.assertEqual(parent_inc1[0], full_path)
+
+        m_inc1 = write_image_from_stream(
+            io.BytesIO(v2), len(v2), inc1_path, source_drive="C:",
+            compression="zstd-balanced" if ZSTD_AVAILABLE else "balanced",
+            chunk_size=65536, backup_type="incremental", parent_image_path=full_path,
+        )
+        self.assertEqual(m_inc1.unchanged_chunks, 3)
+        self.assertLess(m_inc1.stored_size_bytes, m_full.stored_size_bytes)
+        os.utime(inc1_path, (2000, 2000))
+
+        # Inc2: only chunk 3 changes
+        c3_v3 = os.urandom(65536)
+        v3 = c0 + c1_v2 + c2 + c3_v3
+        inc2_path = self.root / "C_OS_incr_20261209_030000.svimg"
+        m_inc2 = write_image_from_stream(
+            io.BytesIO(v3), len(v3), inc2_path, source_drive="C:",
+            compression="zstd-balanced" if ZSTD_AVAILABLE else "balanced",
+            chunk_size=65536, backup_type="incremental", parent_image_path=inc1_path,
+        )
+        os.utime(inc2_path, (3000, 3000))
+        self.assertEqual(m_inc2.unchanged_chunks, 3)
+
+        # Chain resolution & full verification of Inc2
+        chain = resolve_backup_chain(inc2_path)
+        self.assertEqual([p.name for p in chain], [full_path.name, inc1_path.name, inc2_path.name])
+        ok, _, _ = verify_image(inc2_path)
+        self.assertTrue(ok)
+
+        # Extract Inc2 -> must match v3 byte-for-byte
+        out_raw = self.root / "restored_v3.img"
+        extract_to_raw_image(inc2_path, out_raw, history_store=self.history)
+        self.assertEqual(out_raw.read_bytes(), v3)
+
+        # Differential parent lookup must pick full_path (NOT inc2_path)
+        parent_diff = find_latest_parent_image(self.root, "C:", "differential")
+        self.assertIsNotNone(parent_diff)
+        self.assertEqual(parent_diff[0], full_path)
+
+        # Chain-aware retention: keep_count=1 must NOT delete full_path or inc1_path because inc2 depends on them
+        removed = prune_old_images(self.root, "C:", keep_count=1)
+        self.assertEqual(removed, [])
+        self.assertTrue(full_path.exists())
+        self.assertTrue(inc1_path.exists())
 
 
 class TestSafetyGuardrails(unittest.TestCase):

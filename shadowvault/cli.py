@@ -17,10 +17,13 @@ from .disk_imager import (
 )
 from .drives import list_drives
 from .imager import (
+    BACKUP_TYPES,
     COMPRESSION_LEVELS,
     DEFAULT_COMPRESSION,
+    ImageManifest,
     ImageProgress,
     create_hot_image,
+    resolve_backup_chain,
     verify_image,
 )
 from .hardware_prep import HardwarePrepManager, SysprepManager
@@ -37,7 +40,7 @@ def _cli_progress(p: ImageProgress) -> None:
     line = (
         f"\r[{p.phase}] {p.percent:5.1f}% | "
         f"{format_bytes(p.bytes_processed)} / {format_bytes(p.total_bytes)} | "
-        f"{speed_mb:6.1f} MiB/s | ETA {format_duration(p.eta_seconds)}   "
+        f"{speed_mb:6.1f} MiB/s | Elapsed {format_duration(p.elapsed_seconds)} | ETA {format_duration(p.eta_seconds)}   "
     )
     sys.stdout.write(line)
     sys.stdout.flush()
@@ -58,6 +61,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--source", required=True, help="Source drive letter, e.g. C:")
     p_bak.add_argument("--dest", required=True, help="Destination directory on another drive")
     p_bak.add_argument(
+        "--type",
+        dest="backup_type",
+        default="full",
+        choices=list(BACKUP_TYPES),
+        help="Backup type: full, incremental, or differential (default: full)",
+    )
+    p_bak.add_argument(
         "--compression",
         default=DEFAULT_COMPRESSION,
         choices=list(COMPRESSION_LEVELS.keys()),
@@ -71,8 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--keep", type=int, default=0, help="Retention: keep newest N images (0=unlimited)")
     p_bak.add_argument("--verify", action="store_true", help="Verify image integrity after backup")
 
-    p_ver = sub.add_parser("verify", help="Verify integrity of a .svimg image")
+    p_ver = sub.add_parser("verify", help="Verify integrity of a .svimg image (including full chain)")
     p_ver.add_argument("--image", required=True, help="Path to .svimg file")
+
+    p_chn = sub.add_parser("chain", help="Inspect the backup chain for an incremental/differential .svimg")
+    p_chn.add_argument("--image", required=True, help="Path to .svimg file")
 
     p_bd = sub.add_parser("backup-disk", help="Image ALL partitions on a physical disk into a .svdisk bundle")
     p_bd.add_argument("--disk", type=int, required=True, help="Physical disk number (from `disks`)")
@@ -115,7 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--time", default="02:00", help="Start time HH:MM (24-hour)")
     p_sc.add_argument("--day", default="SUN", choices=list(VALID_DAYS), help="Day of week (WEEKLY)")
     p_sc.add_argument("--day-of-month", type=int, default=1, help="Day of month 1-28 (MONTHLY)")
-    p_sc.add_argument("--compression", default="balanced", choices=list(COMPRESSION_LEVELS.keys()))
+    p_sc.add_argument("--type", dest="backup_type", default="incremental", choices=list(BACKUP_TYPES))
+    p_sc.add_argument("--compression", default=DEFAULT_COMPRESSION, choices=list(COMPRESSION_LEVELS.keys()))
     p_sc.add_argument("--keep", type=int, default=5, help="Keep newest N images")
     p_sc.add_argument("--verify", action="store_true")
 
@@ -264,6 +278,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.source,
                 Path(args.dest),
                 compression=args.compression,
+                backup_type=args.backup_type,
                 workers=args.threads,
                 use_ntfs_bitmap=not args.no_bitmap,
                 exclude_pagefile=not args.include_pagefile,
@@ -288,6 +303,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print()
             print(msg)
             return 0 if ok else 1
+
+        if cmd == "chain":
+            chain = resolve_backup_chain(Path(args.image))
+            print(f"Backup chain ({len(chain)} image(s), root -> leaf):")
+            for idx, p in enumerate(chain, 1):
+                m = ImageManifest.from_file(p)
+                print(
+                    f"  {idx}. [{m.backup_type.upper():<12}] {p.name} | "
+                    f"Stored: {format_bytes(m.stored_size_bytes)} | "
+                    f"Unchanged: {m.unchanged_chunks}/{m.chunk_count} chunks | {m.created_at}"
+                )
+            return 0
 
         if cmd == "restore":
             if not args.dry_run and not args.yes:
@@ -354,6 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     day_of_week=args.day,
                     day_of_month=args.day_of_month,
                     compression=args.compression,
+                    backup_type=args.backup_type,
                     keep_count=args.keep,
                     verify_after=args.verify,
                 )

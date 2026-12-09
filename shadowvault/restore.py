@@ -19,7 +19,7 @@ from .imager import (
     ImageCorruptError,
     ImageManifest,
     ImageProgress,
-    iter_image_chunks,
+    iter_chain_chunks,
     manifest_path_for,
     read_image_header,
     verify_image,
@@ -233,39 +233,39 @@ def _stream_restore_to_writer(
 
     with open(image_path, "rb") as fp:
         header = read_image_header(fp)
-        total_bytes = (
-            manifest.raw_size_bytes if manifest else int(header.get("expected_raw_size", 0))
-        )
-        for _, raw_chunk in iter_image_chunks(fp):
-            if cancel_event and cancel_event.is_set():
-                raise ImageCancelledError("Restore cancelled by user.")
-            if writer is not None:
-                writer.write(raw_chunk)
-            sha256.update(raw_chunk)
-            bytes_written += len(raw_chunk)
+    total_bytes = (
+        manifest.raw_size_bytes if manifest else int(header.get("expected_raw_size", 0))
+    )
+    for _, raw_chunk in iter_chain_chunks(image_path):
+        if cancel_event and cancel_event.is_set():
+            raise ImageCancelledError("Restore cancelled by user.")
+        if writer is not None:
+            writer.write(raw_chunk)
+        sha256.update(raw_chunk)
+        bytes_written += len(raw_chunk)
 
-            now = time.monotonic()
-            if progress_cb and (now - last_emit >= 0.15 or bytes_written >= total_bytes):
-                elapsed = max(0.001, now - start_time)
-                speed = bytes_written / elapsed
-                eta = (
-                    (total_bytes - bytes_written) / speed
-                    if (speed > 0 and total_bytes > bytes_written)
-                    else 0.0
+        now = time.monotonic()
+        if progress_cb and (now - last_emit >= 0.15 or bytes_written >= total_bytes):
+            elapsed = max(0.001, now - start_time)
+            speed = bytes_written / elapsed
+            eta = (
+                (total_bytes - bytes_written) / speed
+                if (speed > 0 and total_bytes > bytes_written)
+                else 0.0
+            )
+            progress_cb(
+                ImageProgress(
+                    phase=phase_label,
+                    bytes_processed=bytes_written,
+                    total_bytes=max(total_bytes, bytes_written),
+                    bytes_written=bytes_written,
+                    zero_bytes_skipped=0,
+                    elapsed_seconds=elapsed,
+                    throughput_bps=speed,
+                    eta_seconds=eta,
                 )
-                progress_cb(
-                    ImageProgress(
-                        phase=phase_label,
-                        bytes_processed=bytes_written,
-                        total_bytes=max(total_bytes, bytes_written),
-                        bytes_written=bytes_written,
-                        zero_bytes_skipped=0,
-                        elapsed_seconds=elapsed,
-                        throughput_bps=speed,
-                        eta_seconds=eta,
-                    )
-                )
-                last_emit = now
+            )
+            last_emit = now
 
     digest = sha256.hexdigest()
     if manifest and digest != manifest.sha256:

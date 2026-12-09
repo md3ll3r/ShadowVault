@@ -23,6 +23,7 @@ from .config import (
 from .disk_imager import bare_metal_restore, create_whole_disk_image, list_physical_disks
 from .drives import DriveInfo, list_drives
 from .imager import (
+    BACKUP_TYPES,
     COMPRESSION_LEVELS,
     DEFAULT_COMPRESSION,
     ImageCancelledError,
@@ -30,6 +31,7 @@ from .imager import (
     ImageProgress,
     create_hot_image,
     manifest_path_for,
+    resolve_backup_chain,
     verify_image,
 )
 from .hardware_prep import HardwarePrepManager, SysprepManager
@@ -308,6 +310,8 @@ class ShadowVaultApp(tk.Tk):
         for key, (text, width) in headings.items():
             self.drive_tree.heading(key, text=text)
             self.drive_tree.column(key, width=width, anchor="w")
+        self.drive_tree.tag_configure("os_drive", foreground="#7DD3FC")
+        self.drive_tree.tag_configure("locked_drive", foreground="#FBBF24")
         self.drive_tree.pack(fill="x")
 
         # Destination & Options card
@@ -325,6 +329,16 @@ class ShadowVaultApp(tk.Tk):
         opts_row = ttk.Frame(opt_card, style="Card.TFrame")
         opts_row.pack(fill="x", pady=(0, 8))
 
+        ttk.Label(opts_row, text="Type:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.bak_type_var = tk.StringVar(value="full")
+        ttk.Combobox(
+            opts_row,
+            textvariable=self.bak_type_var,
+            values=list(BACKUP_TYPES),
+            state="readonly",
+            width=12,
+        ).pack(side="left", padx=(0, 12))
+
         ttk.Label(opts_row, text="Compression:", style="Card.TLabel").pack(side="left", padx=(0, 6))
         self.bak_comp_var = tk.StringVar(value=DEFAULT_COMPRESSION)
         ttk.Combobox(
@@ -332,12 +346,12 @@ class ShadowVaultApp(tk.Tk):
             textvariable=self.bak_comp_var,
             values=list(COMPRESSION_LEVELS.keys()),
             state="readonly",
-            width=15,
-        ).pack(side="left", padx=(0, 14))
+            width=14,
+        ).pack(side="left", padx=(0, 12))
 
-        ttk.Label(opts_row, text="Keep Newest N Images (0=All):", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(opts_row, text="Keep N:", style="Card.TLabel").pack(side="left", padx=(0, 6))
         self.bak_keep_var = tk.IntVar(value=5)
-        ttk.Spinbox(opts_row, from_=0, to=100, textvariable=self.bak_keep_var, width=6).pack(side="left", padx=(0, 18))
+        ttk.Spinbox(opts_row, from_=0, to=100, textvariable=self.bak_keep_var, width=5).pack(side="left", padx=(0, 12))
 
         self.bak_verify_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts_row, text="Verify SHA-256 after backup", variable=self.bak_verify_var).pack(side="left")
@@ -370,9 +384,28 @@ class ShadowVaultApp(tk.Tk):
         )
         self.btn_cancel_bak.pack(side="left")
 
-        # Progress & Log card
+        # Progress & Live Telemetry Cards
         prog_card = ttk.Frame(self.tab_backup, style="Card.TFrame", padding=12)
         prog_card.pack(fill="both", expand=True)
+
+        telemetry_row = ttk.Frame(prog_card, style="Card.TFrame")
+        telemetry_row.pack(fill="x", pady=(0, 8))
+        self.stat_speed_var = tk.StringVar(value="0.0 MiB/s")
+        self.stat_written_var = tk.StringVar(value="0 B")
+        self.stat_skipped_var = tk.StringVar(value="0 B")
+        self.stat_elapsed_var = tk.StringVar(value="00:00")
+        self.stat_eta_var = tk.StringVar(value="--:--")
+        for title, var in [
+            ("THROUGHPUT", self.stat_speed_var),
+            ("STORED SIZE", self.stat_written_var),
+            ("SKIPPED / UNCHANGED", self.stat_skipped_var),
+            ("TIME ELAPSED", self.stat_elapsed_var),
+            ("ETA", self.stat_eta_var),
+        ]:
+            tile = tk.Frame(telemetry_row, bg=BG_INPUT, padx=10, pady=6, highlightthickness=1, highlightbackground=BORDER)
+            tile.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            tk.Label(tile, text=title, bg=BG_INPUT, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w")
+            tk.Label(tile, textvariable=var, bg=BG_INPUT, fg=ACCENT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
 
         self.bak_status_var = tk.StringVar(value="Ready. Select a source drive and destination folder on another drive.")
         ttk.Label(prog_card, textvariable=self.bak_status_var, style="Card.TLabel").pack(anchor="w", pady=(0, 6))
@@ -409,6 +442,7 @@ class ShadowVaultApp(tk.Tk):
             return
 
         comp = self.bak_comp_var.get()
+        btype = self.bak_type_var.get()
         keep = int(self.bak_keep_var.get())
         verify_after = bool(self.bak_verify_var.get())
         excl_pagefile = bool(self.bak_excl_pagefile_var.get())
@@ -419,8 +453,13 @@ class ShadowVaultApp(tk.Tk):
         self.btn_start_bak.config(state="disabled")
         self.btn_cancel_bak.config(state="normal")
         self.bak_progress["value"] = 0
+        self.stat_speed_var.set("0.0 MiB/s")
+        self.stat_written_var.set("0 B")
+        self.stat_skipped_var.set("0 B")
+        self.stat_elapsed_var.set("00:00")
+        self.stat_eta_var.set("--:--")
         self._log_backup(
-            f"Starting hot VSS backup: {source_drive} -> {dest_dir} "
+            f"Starting {btype.upper()} hot VSS backup: {source_drive} -> {dest_dir} "
             f"(compression={comp}, keep={keep}, exclude_pagefile={excl_pagefile}, exclude_temp={excl_temp})"
         )
 
@@ -430,6 +469,7 @@ class ShadowVaultApp(tk.Tk):
                     source_drive,
                     Path(dest_dir),
                     compression=comp,
+                    backup_type=btype,
                     exclude_pagefile=excl_pagefile,
                     exclude_temp=excl_temp,
                     keep_count=keep,
@@ -450,12 +490,15 @@ class ShadowVaultApp(tk.Tk):
     def _on_backup_progress(self, p: ImageProgress) -> None:
         self.bak_progress["value"] = p.percent
         speed_mb = p.throughput_bps / (1024 * 1024)
+        self.stat_speed_var.set(f"{speed_mb:.1f} MiB/s")
+        self.stat_written_var.set(format_bytes(p.bytes_written))
+        self.stat_skipped_var.set(format_bytes(p.zero_bytes_skipped))
+        self.stat_elapsed_var.set(format_duration(p.elapsed_seconds))
+        self.stat_eta_var.set(format_duration(p.eta_seconds))
         extra = f" | {p.message}" if p.message else ""
         self.bak_status_var.set(
             f"{p.phase}: {p.percent:.1f}% | "
-            f"{format_bytes(p.bytes_processed)} / {format_bytes(p.total_bytes)} | "
-            f"Written: {format_bytes(p.bytes_written)} | "
-            f"{speed_mb:.1f} MiB/s | ETA {format_duration(p.eta_seconds)}{extra}"
+            f"{format_bytes(p.bytes_processed)} / {format_bytes(p.total_bytes)}{extra}"
         )
 
     def _on_backup_done(self, manifest: ImageManifest, dest_dir: str) -> None:
@@ -463,6 +506,8 @@ class ShadowVaultApp(tk.Tk):
         self.btn_start_bak.config(state="normal")
         self.btn_cancel_bak.config(state="disabled")
         self.bak_progress["value"] = 100
+        self.stat_elapsed_var.set(format_duration(manifest.duration_seconds))
+        self.stat_eta_var.set("00:00")
         summary = (
             f"Backup complete: {Path(dest_dir) / manifest.image_file}\n"
             f"Raw: {format_bytes(manifest.raw_size_bytes)} -> Stored: {format_bytes(manifest.stored_size_bytes)} "
@@ -547,9 +592,27 @@ class ShadowVaultApp(tk.Tk):
         ttk.Button(btn_row, text="Dissimilar Hardware Prep...", style="Secondary.TButton", command=self._run_hardware_prep_dialog).pack(side="left", padx=(0, 8))
         ttk.Button(btn_row, text="Unlock BitLocker Drive...", style="Secondary.TButton", command=self._unlock_bitlocker_dialog).pack(side="right")
 
-        # Progress card
+        # Progress card with live telemetry
         prog_card = ttk.Frame(self.tab_restore, style="Card.TFrame", padding=12)
         prog_card.pack(fill="both", expand=True)
+
+        res_tel = ttk.Frame(prog_card, style="Card.TFrame")
+        res_tel.pack(fill="x", pady=(0, 8))
+        self.res_speed_var = tk.StringVar(value="0.0 MiB/s")
+        self.res_done_var = tk.StringVar(value="0 B")
+        self.res_elapsed_var = tk.StringVar(value="00:00")
+        self.res_eta_var = tk.StringVar(value="--:--")
+        for title, var in [
+            ("THROUGHPUT", self.res_speed_var),
+            ("PROCESSED", self.res_done_var),
+            ("TIME ELAPSED", self.res_elapsed_var),
+            ("ETA", self.res_eta_var),
+        ]:
+            tile = tk.Frame(res_tel, bg=BG_INPUT, padx=10, pady=6, highlightthickness=1, highlightbackground=BORDER)
+            tile.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            tk.Label(tile, text=title, bg=BG_INPUT, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w")
+            tk.Label(tile, textvariable=var, bg=BG_INPUT, fg=ACCENT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+
         self.res_status_var = tk.StringVar(value="Select an image to inspect, verify, or restore.")
         ttk.Label(prog_card, textvariable=self.res_status_var, style="Card.TLabel").pack(anchor="w", pady=(0, 6))
         self.res_progress = ttk.Progressbar(prog_card, mode="determinate", maximum=100)
@@ -573,11 +636,17 @@ class ShadowVaultApp(tk.Tk):
         if mpath.exists():
             try:
                 m = ImageManifest.from_file(p)
+                try:
+                    chain = resolve_backup_chain(p)
+                    chain_str = " -> ".join(c.name for c in chain)
+                    chain_note = f"Chain ({len(chain)} image{'s' if len(chain) != 1 else ''}, OK): {chain_str}"
+                except Exception as c_exc:
+                    chain_note = f"WARNING — Broken Chain: {c_exc}"
                 self.res_manifest_var.set(
-                    f"Source: {m.source_drive} ({m.source_label or 'Local Disk'}, {m.source_filesystem}, BitLocker: {m.source_bitlocker_status}) on {m.hostname}  |  "
-                    f"Created: {m.created_at}\n"
-                    f"Raw Size: {format_bytes(m.raw_size_bytes)}  |  Stored: {format_bytes(m.stored_size_bytes)} "
-                    f"({m.compression_ratio:.1%}, {m.compression})  |  SHA-256: {m.sha256[:24]}..."
+                    f"[{m.backup_type.upper()}] Source: {m.source_drive} ({m.source_label or 'Local Disk'}, {m.source_filesystem}, BitLocker: {m.source_bitlocker_status}) on {m.hostname}  |  Created: {m.created_at}\n"
+                    f"Raw: {format_bytes(m.raw_size_bytes)}  |  Stored: {format_bytes(m.stored_size_bytes)} "
+                    f"({m.compression_ratio:.1%}, {m.compression})  |  Unchanged: {m.unchanged_chunks}/{m.chunk_count} chunks  |  SHA-256: {m.sha256[:20]}...\n"
+                    f"{chain_note}"
                 )
             except Exception as exc:
                 self.res_manifest_var.set(f"Could not read manifest: {exc}")
@@ -687,6 +756,10 @@ class ShadowVaultApp(tk.Tk):
         self.btn_start_res.config(state="disabled")
         self.btn_cancel_res.config(state="normal")
         self.res_progress["value"] = 0
+        self.res_speed_var.set("0.0 MiB/s")
+        self.res_done_var.set("0 B")
+        self.res_elapsed_var.set("00:00")
+        self.res_eta_var.set("--:--")
         self._append_log(self.res_log, start_msg)
 
         def _worker():
@@ -705,9 +778,13 @@ class ShadowVaultApp(tk.Tk):
     def _on_restore_progress(self, p: ImageProgress) -> None:
         self.res_progress["value"] = p.percent
         speed_mb = p.throughput_bps / (1024 * 1024)
+        self.res_speed_var.set(f"{speed_mb:.1f} MiB/s")
+        self.res_done_var.set(format_bytes(p.bytes_processed))
+        self.res_elapsed_var.set(format_duration(p.elapsed_seconds))
+        self.res_eta_var.set(format_duration(p.eta_seconds))
         self.res_status_var.set(
             f"{p.phase}: {p.percent:.1f}% | {format_bytes(p.bytes_processed)} / {format_bytes(p.total_bytes)} | "
-            f"{speed_mb:.1f} MiB/s | ETA {format_duration(p.eta_seconds)}"
+            f"Elapsed {format_duration(p.elapsed_seconds)} | ETA {format_duration(p.eta_seconds)}"
         )
 
     def _on_restore_done(self, msg: str) -> None:
@@ -715,6 +792,7 @@ class ShadowVaultApp(tk.Tk):
         self.btn_start_res.config(state="normal")
         self.btn_cancel_res.config(state="disabled")
         self.res_progress["value"] = 100
+        self.res_eta_var.set("00:00")
         self.res_status_var.set(msg)
         self._append_log(self.res_log, msg)
         self._refresh_history()
@@ -765,9 +843,13 @@ class ShadowVaultApp(tk.Tk):
         self.sch_day_var = tk.StringVar(value="SUN")
         ttk.Combobox(r2, textvariable=self.sch_day_var, values=list(VALID_DAYS), state="readonly", width=7).pack(side="left", padx=(0, 10))
 
-        ttk.Label(r2, text="Compression:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(r2, text="Type:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        self.sch_type_var = tk.StringVar(value="incremental")
+        ttk.Combobox(r2, textvariable=self.sch_type_var, values=list(BACKUP_TYPES), state="readonly", width=11).pack(side="left", padx=(0, 8))
+
+        ttk.Label(r2, text="Compression:", style="Card.TLabel").pack(side="left", padx=(0, 4))
         self.sch_comp_var = tk.StringVar(value=DEFAULT_COMPRESSION)
-        ttk.Combobox(r2, textvariable=self.sch_comp_var, values=list(COMPRESSION_LEVELS.keys()), state="readonly", width=13).pack(side="left", padx=(0, 10))
+        ttk.Combobox(r2, textvariable=self.sch_comp_var, values=list(COMPRESSION_LEVELS.keys()), state="readonly", width=12).pack(side="left", padx=(0, 8))
 
         ttk.Label(r2, text="Keep:", style="Card.TLabel").pack(side="left", padx=(0, 6))
         self.sch_keep_var = tk.IntVar(value=5)
@@ -817,6 +899,7 @@ class ShadowVaultApp(tk.Tk):
                 start_time=self.sch_time_var.get(),
                 day_of_week=self.sch_day_var.get(),
                 compression=self.sch_comp_var.get(),
+                backup_type=self.sch_type_var.get(),
                 keep_count=int(self.sch_keep_var.get()),
             )
             self.scheduler.create_job(job)
@@ -1247,6 +1330,11 @@ class ShadowVaultApp(tk.Tk):
         self.btn_start_bak.config(state="disabled")
         self.btn_cancel_bak.config(state="normal")
         self.bak_progress["value"] = 0
+        self.stat_speed_var.set("0.0 MiB/s")
+        self.stat_written_var.set("0 B")
+        self.stat_skipped_var.set("0 B")
+        self.stat_elapsed_var.set("00:00")
+        self.stat_eta_var.set("--:--")
         self._log_backup(f"Starting whole-disk backup of Disk {disk_num} -> {dest_dir} (compression={comp})...")
 
         def _worker():
@@ -1468,9 +1556,15 @@ class ShadowVaultApp(tk.Tk):
         non_os_choices: List[str] = []
         for d in self.drives:
             tag = " [OS]" if d.is_system else ""
+            row_tags = ()
+            if d.bitlocker_locked:
+                row_tags = ("locked_drive",)
+            elif d.is_system:
+                row_tags = ("os_drive",)
             self.drive_tree.insert(
                 "",
                 "end",
+                tags=row_tags,
                 values=(
                     f"{d.letter}{tag}",
                     d.label or "Local Disk",
