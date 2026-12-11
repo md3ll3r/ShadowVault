@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 import threading
@@ -48,6 +49,8 @@ from .scheduler import (
 from .vss import VSSManager
 from .winpe import is_winpe, repair_bootloader
 
+
+logger = logging.getLogger("shadowvault.gui")
 
 # Dark Slate palette
 BG_MAIN = "#0F172A"
@@ -100,10 +103,19 @@ class ShadowVaultApp(tk.Tk):
         self._setup_styles()
         self._build_header()
         self._build_tabs()
-        self._refresh_drives()
-        self._refresh_schedules()
-        self._refresh_rescue_info()
-        self._refresh_history()
+        # In WinPE Rescue Mode, open directly to Restore & Verify tab
+        if self.in_winpe:
+            self.notebook.select(self.tab_restore)
+        for init_fn in (
+            self._refresh_drives,
+            self._refresh_schedules,
+            self._refresh_rescue_info,
+            self._refresh_history,
+        ):
+            try:
+                init_fn()
+            except Exception as exc:
+                logger.warning("Non-fatal startup refresh error in %s: %s", init_fn.__name__, exc)
 
     # ------------------------------------------------------------------ Styling
     def _apply_window_icon(self) -> None:

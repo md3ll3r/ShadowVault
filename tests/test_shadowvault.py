@@ -656,6 +656,35 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
         self.assertIn("winpe Yes", joined_all)
         self.assertIn("startnet.cmd", generate_winpeshl_ini())
 
+    def test_winpe_no_powershell_graceful_fallback(self) -> None:
+        from shadowvault.disk_imager import list_physical_disks
+
+        def no_ps_runner(cmd, timeout=30):
+            if cmd[0].lower() == "powershell":
+                raise FileNotFoundError("powershell.exe not found in WinRE")
+            if cmd[0].lower() == "diskpart":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "  Disk ###  Status         Size     Free     Dyn  Gpt\n"
+                        "  --------  -------------  -------  -------  ---  ---\n"
+                        "  Disk 0    Online          238 GB      0 B        *\n"
+                        "  Disk 1    Online          489 GB      0 B        *\n"
+                    ),
+                    stderr="",
+                )
+            raise FileNotFoundError(cmd[0])
+
+        builder = RescueMediaBuilder(runner=no_ps_runner)
+        self.assertEqual(builder.list_usb_disks(), [])
+
+        disks = list_physical_disks(runner=no_ps_runner)
+        self.assertEqual(len(disks), 2)
+        self.assertEqual(disks[0].disk_number, 0)
+        self.assertEqual(disks[0].partition_style, "GPT")
+        self.assertEqual(disks[1].disk_number, 1)
+
 
 class TestHardwarePrepAndSysprep(unittest.TestCase):
     def test_hardware_prep_injects_drivers_patches_hive_and_unloads(self) -> None:

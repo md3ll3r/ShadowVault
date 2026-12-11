@@ -190,10 +190,15 @@ def list_physical_disks(runner=None) -> List[PhysicalDiskInfo]:
         "}); "
         "if ($disks.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $disks -Depth 4 -Compress }"
     )
-    res = run_fn(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=25)
-    if res.returncode != 0 or not (res.stdout or "").strip():
-        return []
-    data = json.loads(res.stdout)
+    try:
+        res = run_fn(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=25)
+        if res.returncode == 0 and (res.stdout or "").strip():
+            data = json.loads(res.stdout)
+        else:
+            return _list_physical_disks_diskpart(run_fn)
+    except Exception as exc:
+        logger.debug("PowerShell Get-Disk unavailable (%s); falling back to DiskPart", exc)
+        return _list_physical_disks_diskpart(run_fn)
     if isinstance(data, dict):
         data = [data]
 
@@ -232,6 +237,52 @@ def list_physical_disks(runner=None) -> List[PhysicalDiskInfo]:
             )
         )
     return disks
+
+
+def _list_physical_disks_diskpart(run_fn) -> List[PhysicalDiskInfo]:
+    """WinPE-safe fallback: enumerate physical disks via `diskpart` when PowerShell is absent."""
+    import re
+
+    script_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+            tf.write("list disk\nexit\n")
+            script_path = Path(tf.name)
+        res = run_fn(["diskpart", "/s", str(script_path)], timeout=30)
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return []
+        disks: List[PhysicalDiskInfo] = []
+        for line in res.stdout.splitlines():
+            # e.g. "  Disk 0    Online          238 GB      0 B        *"
+            m = re.match(
+                r"^\s*Disk\s+(\d+)\s+(\S+)\s+(\d+)\s+(B|KB|MB|GB|TB)\s+.*?(\*)?\s*$",
+                line,
+                re.IGNORECASE,
+            )
+            if not m:
+                continue
+            num = int(m.group(1))
+            val = int(m.group(3))
+            unit = m.group(4).upper()
+            mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}[unit]
+            is_gpt = bool(m.group(5))
+            disks.append(
+                PhysicalDiskInfo(
+                    disk_number=num,
+                    friendly_name=f"Physical Disk {num} ({m.group(2)})",
+                    bus_type="Unknown",
+                    partition_style="GPT" if is_gpt else "MBR",
+                    size_bytes=val * mult,
+                    is_boot_disk=False,
+                    partitions=[],
+                )
+            )
+        return disks
+    except Exception:
+        return []
+    finally:
+        if script_path is not None:
+            script_path.unlink(missing_ok=True)
 
 
 def build_blank_gpt_diskpart_script(

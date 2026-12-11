@@ -240,10 +240,13 @@ class TaskSchedulerManager:
         """Return live Next Run Time / Status from Windows Task Scheduler."""
         safe_name = sanitize_job_name(name)
         task_name = f"{TASK_FOLDER}{safe_name}"
-        res = self._runner(
-            ["schtasks", "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-            timeout=15,
-        )
+        try:
+            res = self._runner(
+                ["schtasks", "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
+                timeout=15,
+            )
+        except Exception:
+            return {"Status": "Unavailable", "Next Run Time": "N/A", "Last Run Time": "N/A"}
         if res.returncode != 0:
             return {"Status": "Not Registered", "Next Run Time": "N/A", "Last Run Time": "N/A"}
 

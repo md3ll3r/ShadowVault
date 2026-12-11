@@ -313,13 +313,17 @@ class RescueMediaBuilder:
             "}); "
             "if ($disks.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $disks -Depth 3 -Compress }"
         )
-        res = self._runner(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            timeout=20,
-        )
-        if res.returncode != 0 or not (res.stdout or "").strip():
+        try:
+            res = self._runner(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                timeout=20,
+            )
+            if res.returncode != 0 or not (res.stdout or "").strip():
+                return []
+            data = json.loads(res.stdout)
+        except Exception as exc:
+            logger.debug("list_usb_disks unavailable (e.g. WinPE without PowerShell): %s", exc)
             return []
-        data = json.loads(res.stdout)
         if isinstance(data, dict):
             data = [data]
         return [
