@@ -60,6 +60,7 @@ from shadowvault.rescue import (
     USBDriveInfo,
     build_usb_diskpart_script,
     generate_startnet_cmd,
+    generate_winpeshl_ini,
     parse_reagentc_winre_location,
 )
 from shadowvault.restore import (
@@ -628,6 +629,30 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
 
         # Verify DISM /Discard was called in finally after /Commit failed
         self.assertTrue(any("/Discard" in " ".join(c) for c in dism_calls))
+
+    def test_winpe_ramdisk_bcd_generation_uefi_and_bios(self) -> None:
+        cmds = []
+
+        def fake_runner(cmd, timeout=30):
+            cmds.append(cmd)
+            if "/application" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="The entry {11111111-2222-3333-4444-555555555555} was successfully created.", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="The operation completed successfully.", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            builder = RescueMediaBuilder(runner=fake_runner)
+            builder.create_winpe_ramdisk_bcd(Path(td) / "EFI" / "Microsoft" / "Boot" / "BCD", uefi=True)
+            builder.create_winpe_ramdisk_bcd(Path(td) / "Boot" / "BCD", uefi=False)
+
+        joined_all = "\n".join(" ".join(c) for c in cmds)
+        self.assertIn(r"ramdisk=[boot]\sources\boot.wim,{ramdiskoptions}", joined_all)
+        self.assertIn(r"ramdisksdipath \Boot\boot.sdi", joined_all)
+        self.assertIn(r"\Windows\System32\Boot\winload.efi", joined_all)
+        self.assertIn(r"\Windows\System32\Boot\winload.exe", joined_all)
+        self.assertIn("winpe Yes", joined_all)
+        self.assertIn("startnet.cmd", generate_winpeshl_ini())
 
 
 class TestHardwarePrepAndSysprep(unittest.TestCase):

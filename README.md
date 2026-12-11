@@ -91,6 +91,13 @@ python -m shadowvault backup-disk --disk 0 --dest D:\Backups --compression balan
 python -m shadowvault bare-metal-restore --image D:\Backups\Disk0_NVMe.svdisk --disk 1 --dry-run
 ```
 
+## Building a Standalone Windows `.exe`
+```powershell
+cd C:\Users\user\.gemini\antigravity\scratch\ShadowVault
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+```
+This produces a single-file, UAC-elevated `dist\ShadowVault.exe` (~12.4 MB) with Python 3.14, `zstd`, and Tkinter bundled — no Python installation required on target PCs.
+
 ## Running Tests
 ```powershell
 cd C:\Users\user\.gemini\antigravity\scratch\ShadowVault

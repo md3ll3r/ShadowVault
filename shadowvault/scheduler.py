@@ -119,10 +119,15 @@ class TaskSchedulerManager:
         verify_flag = " --verify" if job.verify_after else ""
         keep_flag = f" --keep {int(job.keep_count)}" if job.keep_count > 0 else ""
 
+        if getattr(sys, "frozen", False):
+            invoke = f'"{python_exe}" backup '
+        else:
+            invoke = f'"{python_exe}" -m shadowvault backup '
+
         script = (
             "@echo off\r\n"
             f'cd /d "{self.project_root}"\r\n'
-            f'"{python_exe}" -m shadowvault backup '
+            f'{invoke}'
             f'--source "{job.source_drive}" '
             f'--dest "{job.dest_dir}" '
             f'--type {job.backup_type} '

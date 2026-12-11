@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -1038,9 +1039,19 @@ class ShadowVaultApp(tk.Tk):
 
         log_card = ttk.Frame(self.tab_rescue, style="Card.TFrame", padding=12)
         log_card.pack(fill="both", expand=True)
-        ttk.Label(log_card, text="Rescue Media Build Log", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+
+        status_row = ttk.Frame(log_card, style="Card.TFrame")
+        status_row.pack(fill="x", pady=(0, 6))
+        self.rescue_status_var = tk.StringVar(value="Ready to build bootable Rescue USB.")
+        ttk.Label(status_row, textvariable=self.rescue_status_var, style="Card.TLabel").pack(side="left")
+        self.rescue_elapsed_var = tk.StringVar(value="Elapsed: 00:00")
+        ttk.Label(status_row, textvariable=self.rescue_elapsed_var, style="Section.TLabel").pack(side="right")
+
+        self.rescue_progress = ttk.Progressbar(log_card, mode="determinate", maximum=100)
+        self.rescue_progress.pack(fill="x", pady=(0, 8))
+
         self.rescue_log = tk.Text(
-            log_card, height=9, bg=BG_INPUT, fg=FG_TEXT, insertbackground=FG_TEXT,
+            log_card, height=8, bg=BG_INPUT, fg=FG_TEXT, insertbackground=FG_TEXT,
             relief="flat", font=("Consolas", 9), state="disabled"
         )
         self.rescue_log.pack(fill="both", expand=True)
@@ -1095,7 +1106,12 @@ class ShadowVaultApp(tk.Tk):
         inject_drv = bool(self.rescue_drivers_var.get())
 
         self._worker_busy = True
+        self._rescue_start_time = time.monotonic()
         self.btn_build_usb.config(state="disabled")
+        self.rescue_progress["value"] = 0
+        self.rescue_status_var.set("0% — Starting Rescue USB build...")
+        self.rescue_elapsed_var.set("Elapsed: 00:00")
+        self._tick_rescue_timer()
         self._append_log(self.rescue_log, f"Starting Rescue USB build on {target_usb.display_name}...")
 
         def _worker():
@@ -1105,6 +1121,7 @@ class ShadowVaultApp(tk.Tk):
                     inject_host_drivers=inject_drv,
                     python_runtime_dir=Path(py_dir) if py_dir else None,
                     progress_cb=lambda m: self.after(0, self._append_log, self.rescue_log, m),
+                    percent_cb=lambda pct, m: self.after(0, self._on_rescue_progress, pct, m),
                 )
                 self.after(0, self._on_rescue_done, msg, None)
             except Exception as exc:
@@ -1112,13 +1129,28 @@ class ShadowVaultApp(tk.Tk):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _tick_rescue_timer(self) -> None:
+        if not self._worker_busy or not hasattr(self, "_rescue_start_time") or self._rescue_start_time is None:
+            return
+        elapsed = time.monotonic() - self._rescue_start_time
+        self.rescue_elapsed_var.set(f"Elapsed: {format_duration(elapsed)}")
+        self.after(1000, self._tick_rescue_timer)
+
+    def _on_rescue_progress(self, pct: float, msg: str) -> None:
+        self.rescue_progress["value"] = pct
+        self.rescue_status_var.set(f"{pct:.0f}% — {msg}")
+
     def _on_rescue_done(self, msg: str, err: Optional[str]) -> None:
         self._worker_busy = False
+        self._rescue_start_time = None
         self.btn_build_usb.config(state="normal")
         if err:
+            self.rescue_status_var.set(f"Failed: {err}")
             self._append_log(self.rescue_log, f"ERROR: {err}")
             messagebox.showerror("Rescue USB Build Failed", err)
         else:
+            self.rescue_progress["value"] = 100
+            self.rescue_status_var.set("100% — Rescue USB ready.")
             self._append_log(self.rescue_log, msg)
             messagebox.showinfo("Rescue USB Ready", msg)
 

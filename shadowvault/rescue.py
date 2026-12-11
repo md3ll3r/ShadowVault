@@ -110,6 +110,14 @@ def build_usb_diskpart_script(
     )
 
 
+def generate_winpeshl_ini() -> str:
+    """Override WinRE's default recenv.exe launcher so boot.wim launches ShadowVault directly."""
+    return (
+        "[LaunchApps]\r\n"
+        "%SYSTEMDRIVE%\\Windows\\System32\\cmd.exe, /k %SYSTEMDRIVE%\\Windows\\System32\\startnet.cmd\r\n"
+    )
+
+
 def generate_startnet_cmd() -> str:
     """Generate WinPE `startnet.cmd` to initialize hardware and launch ShadowVault Rescue."""
     return (
@@ -191,6 +199,70 @@ class RescueMediaBuilder:
 
         return sources
 
+    def find_boot_sdi(self) -> Optional[Path]:
+        """Locate Windows `boot.sdi` required for WinPE/WinRE RAMDisk booting."""
+        candidates = [
+            Path(r"C:\Windows\Boot\DVD\EFI\boot.sdi"),
+            Path(r"C:\Windows\Boot\DVD\PCAT\boot.sdi"),
+            Path(r"C:\Windows\System32\boot.sdi"),
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
+    def create_winpe_ramdisk_bcd(self, bcd_path: Path, *, uefi: bool) -> None:
+        """Build a hardware-independent WinPE RAMDisk BCD pointing to `[boot]\\sources\\boot.wim`.
+
+        Replaces the host-OS BCD created by `bcdboot` (which causes 0xc000000e on other PCs).
+        """
+        bcd_path = Path(bcd_path)
+        bcd_path.parent.mkdir(parents=True, exist_ok=True)
+        if bcd_path.exists():
+            try:
+                os.chmod(bcd_path, 0o666)
+                bcd_path.unlink()
+            except OSError:
+                pass
+
+        store = str(bcd_path)
+        winload = r"\Windows\System32\Boot\winload.efi" if uefi else r"\Windows\System32\Boot\winload.exe"
+
+        def _bcd(args: List[str]) -> str:
+            res = self._runner(["bcdedit", "/store", store] + args, timeout=30)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"bcdedit failed: {args}").strip()
+                raise RescueBuildError(f"BCD creation failed ({' '.join(args)}): {err}")
+            return (res.stdout or "").strip()
+
+        res_create = self._runner(["bcdedit", "/createstore", store], timeout=30)
+        if res_create.returncode != 0:
+            err = (res_create.stderr or res_create.stdout or "bcdedit /createstore failed").strip()
+            raise RescueBuildError(f"Failed to create BCD store {store}: {err}")
+
+        _bcd(["/create", "{bootmgr}", "/d", "ShadowVault Rescue Boot Manager"])
+        _bcd(["/set", "{bootmgr}", "device", "boot"])
+        _bcd(["/set", "{bootmgr}", "timeout", "5"])
+
+        _bcd(["/create", "{ramdiskoptions}", "/d", "ShadowVault Ramdisk Options"])
+        _bcd(["/set", "{ramdiskoptions}", "ramdisksdidevice", "boot"])
+        _bcd(["/set", "{ramdiskoptions}", "ramdisksdipath", r"\Boot\boot.sdi"])
+
+        out = _bcd(["/create", "/d", "ShadowVault Rescue Environment (WinRE)", "/application", "osloader"])
+        guid_match = re.search(r"\{[0-9a-fA-F\-]+\}", out)
+        if not guid_match:
+            raise RescueBuildError(f"Could not parse OS loader GUID from bcdedit output: {out!r}")
+        guid = guid_match.group(0)
+
+        _bcd(["/set", guid, "device", r"ramdisk=[boot]\sources\boot.wim,{ramdiskoptions}"])
+        _bcd(["/set", guid, "osdevice", r"ramdisk=[boot]\sources\boot.wim,{ramdiskoptions}"])
+        _bcd(["/set", guid, "path", winload])
+        _bcd(["/set", guid, "systemroot", r"\Windows"])
+        _bcd(["/set", guid, "detecthal", "Yes"])
+        _bcd(["/set", guid, "winpe", "Yes"])
+        _bcd(["/displayorder", guid, "/addlast"])
+        _bcd(["/default", guid])
+
     def find_oscdimg(self) -> Optional[Path]:
         """Locate Windows ADK `oscdimg.exe` for optional bootable ISO generation."""
         candidates = [
@@ -250,6 +322,7 @@ class RescueMediaBuilder:
         inject_host_drivers: bool = True,
         python_runtime_dir: Optional[Path] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        percent_cb: Optional[Callable[[float, str], None]] = None,
     ) -> Path:
         """Copy, mount, inject ShadowVault + drivers, and commit a custom `boot.wim`."""
         if self._runner == _default_run and not is_admin():
@@ -257,17 +330,18 @@ class RescueMediaBuilder:
                 "Administrator privileges are required to mount and customize boot.wim with DISM."
             )
 
-        def _log(msg: str) -> None:
+        def _log(msg: str, pct: Optional[float] = None) -> None:
             logger.info(msg)
             if progress_cb:
                 progress_cb(msg)
+            if percent_cb and pct is not None:
+                percent_cb(pct, msg)
 
         dest_wim = Path(dest_wim)
         dest_wim.parent.mkdir(parents=True, exist_ok=True)
-        _log(f"Copying base boot image from {source_wim}...")
+        _log(f"Copying base boot image from {source_wim}...", 5.0)
         if self._runner == _default_run:
             shutil.copy2(source_wim, dest_wim)
-            # Winre.wim is often read-only/hidden
             os.chmod(dest_wim, 0o666)
         else:
             dest_wim.write_bytes(b"MOCK_WIM")
@@ -280,7 +354,7 @@ class RescueMediaBuilder:
 
             if inject_host_drivers:
                 drivers_dir.mkdir(parents=True, exist_ok=True)
-                _log("Exporting host Windows storage/NVMe/USB drivers via DISM...")
+                _log("Exporting host Windows storage/NVMe/USB drivers via DISM...", 15.0)
                 exp = self._runner(
                     ["dism", "/Online", "/Export-Driver", f"/Destination:{drivers_dir}"],
                     timeout=300,
@@ -291,7 +365,7 @@ class RescueMediaBuilder:
                         "continuing with built-in WinRE drivers."
                     )
 
-            _log(f"Mounting {dest_wim.name} via DISM...")
+            _log(f"Mounting {dest_wim.name} via DISM...", 30.0)
             mnt = self._runner(
                 [
                     "dism",
@@ -310,7 +384,7 @@ class RescueMediaBuilder:
             committed = False
             try:
                 if inject_host_drivers and drivers_dir.exists():
-                    _log("Injecting exported storage/NVMe/USB drivers into Rescue image...")
+                    _log("Injecting exported storage/NVMe/USB drivers into Rescue image...", 42.0)
                     add_drv = self._runner(
                         [
                             "dism",
@@ -326,10 +400,9 @@ class RescueMediaBuilder:
                             "Warning: Some drivers were skipped by DISM (normal for non-WinPE drivers)."
                         )
 
-                # Copy ShadowVault package into X:\ShadowVault
                 sv_dest = mount_dir / "ShadowVault" / "shadowvault"
                 sv_src = self.project_root / "shadowvault"
-                _log("Embedding ShadowVault rescue modules into boot.wim...")
+                _log("Embedding ShadowVault rescue modules into boot.wim...", 58.0)
                 if sv_src.exists():
                     shutil.copytree(
                         sv_src,
@@ -338,9 +411,8 @@ class RescueMediaBuilder:
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                     )
 
-                # Optionally bundle portable Python runtime
                 if python_runtime_dir and Path(python_runtime_dir).exists():
-                    _log(f"Bundling portable Python runtime from {python_runtime_dir}...")
+                    _log(f"Bundling portable Python runtime from {python_runtime_dir}...", 62.0)
                     shutil.copytree(
                         Path(python_runtime_dir),
                         mount_dir / "ShadowVault" / "python",
@@ -348,12 +420,12 @@ class RescueMediaBuilder:
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "test", "tests"),
                     )
 
-                # Write startnet.cmd auto-launcher
                 sys32 = mount_dir / "Windows" / "System32"
                 sys32.mkdir(parents=True, exist_ok=True)
+                (sys32 / "winpeshl.ini").write_text(generate_winpeshl_ini(), encoding="utf-8")
                 (sys32 / "startnet.cmd").write_text(generate_startnet_cmd(), encoding="utf-8")
 
-                _log("Committing and unmounting boot.wim...")
+                _log("Committing and unmounting boot.wim (this may take 1-2 minutes)...", 68.0)
                 unmnt = self._runner(
                     ["dism", "/Unmount-Wim", f"/MountDir:{mount_dir}", "/Commit"],
                     timeout=300,
@@ -381,6 +453,7 @@ class RescueMediaBuilder:
         inject_host_drivers: bool = True,
         python_runtime_dir: Optional[Path] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        percent_cb: Optional[Callable[[float, str], None]] = None,
     ) -> str:
         """Format a USB drive and write a bootable UEFI/BIOS ShadowVault Rescue environment."""
         if self._runner == _default_run and not is_admin():
@@ -388,12 +461,13 @@ class RescueMediaBuilder:
                 "Administrator privileges are required to build a bootable Rescue USB."
             )
 
-        def _log(msg: str) -> None:
+        def _log(msg: str, pct: Optional[float] = None) -> None:
             logger.info(msg)
             if progress_cb:
                 progress_cb(msg)
+            if percent_cb and pct is not None:
+                percent_cb(pct, msg)
 
-        # Verify disk is truly a USB disk before running diskpart
         if self._runner == _default_run:
             usb_disks = self.list_usb_disks()
             if not any(d.disk_number == usb_disk.disk_number for d in usb_disks):
@@ -420,6 +494,7 @@ class RescueMediaBuilder:
                 inject_host_drivers=inject_host_drivers,
                 python_runtime_dir=python_runtime_dir,
                 progress_cb=progress_cb,
+                percent_cb=percent_cb,
             )
 
             dp_script = tmp_path / "format_usb.txt"
@@ -432,7 +507,7 @@ class RescueMediaBuilder:
                 ),
                 encoding="utf-8",
             )
-            _log(f"Partitioning and formatting USB Disk {usb_disk.disk_number} via DiskPart...")
+            _log(f"Partitioning and formatting USB Disk {usb_disk.disk_number} via DiskPart...", 78.0)
             dp = self._runner(["diskpart", "/s", str(dp_script)], timeout=180)
             if dp.returncode != 0:
                 raise RescueBuildError(
@@ -440,7 +515,7 @@ class RescueMediaBuilder:
                 )
 
             boot_root = Path(f"{boot_letter}:\\")
-            _log(f"Writing UEFI & BIOS boot files to {boot_letter}:\\ ...")
+            _log(f"Writing UEFI & BIOS boot files to {boot_letter}:\\ ...", 84.0)
             bcd = self._runner(
                 ["bcdboot", r"C:\Windows", "/s", f"{boot_letter}:", "/f", "ALL"],
                 timeout=60,
@@ -448,14 +523,24 @@ class RescueMediaBuilder:
             if bcd.returncode != 0:
                 _log(f"Warning: bcdboot returned {bcd.returncode}: {(bcd.stderr or bcd.stdout or '').strip()}")
 
-            # Configure WinPE RAMDisk BCD entry pointing to \sources\boot.wim
-            _log(f"Copying customized Rescue boot.wim to {boot_letter}:\\sources\\boot.wim ...")
+            boot_sdi = self.find_boot_sdi()
             if self._runner == _default_run:
+                if not boot_sdi:
+                    raise RescueBuildError(
+                        "Could not find Windows boot.sdi in C:\\Windows\\Boot\\DVD\\EFI\\boot.sdi."
+                    )
+                (boot_root / "Boot").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(boot_sdi, boot_root / "Boot" / "boot.sdi")
                 (boot_root / "sources").mkdir(parents=True, exist_ok=True)
+                _log(f"Copying customized Rescue boot.wim to {boot_letter}:\\sources\\boot.wim ...", 88.0)
                 shutil.copy2(staged_wim, boot_root / "sources" / "boot.wim")
 
+            _log("Building hardware-independent UEFI & BIOS WinPE RAMDisk BCD stores...", 95.0)
+            self.create_winpe_ramdisk_bcd(boot_root / "EFI" / "Microsoft" / "Boot" / "BCD", uefi=True)
+            self.create_winpe_ramdisk_bcd(boot_root / "Boot" / "BCD", uefi=False)
+
             self._runner(["bootsect", "/nt60", f"{boot_letter}:", "/force", "/mbr"], timeout=60)
-            _log(f"Rescue USB created successfully on Disk {usb_disk.disk_number} ({boot_letter}:).")
+            _log(f"Rescue USB created successfully on Disk {usb_disk.disk_number} ({boot_letter}:).", 100.0)
             return f"Bootable ShadowVault Rescue USB ready on Disk {usb_disk.disk_number} ({boot_letter}:)."
 
     @staticmethod

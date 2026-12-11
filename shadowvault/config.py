@@ -28,14 +28,16 @@ def is_admin() -> bool:
 
 
 def relaunch_as_admin(args: Optional[List[str]] = None) -> bool:
-    """Prompt UAC to relaunch the current Python application elevated."""
+    """Prompt UAC to relaunch the current Python application or frozen .exe elevated."""
     if os.name != "nt":
         return False
     executable = sys.executable
     if args is None:
         args = sys.argv[1:]
-    # If launched via `-m shadowvault`, preserve module invocation
-    params_list = ["-m", "shadowvault"] + list(args)
+    if getattr(sys, "frozen", False):
+        params_list = list(args)
+    else:
+        params_list = ["-m", "shadowvault"] + list(args)
     params = " ".join(f'"{p}"' if " " in p else p for p in params_list)
     rc = ctypes.windll.shell32.ShellExecuteW(
         None, "runas", executable, params, os.getcwd(), 1
