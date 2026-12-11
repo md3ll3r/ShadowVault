@@ -1,5 +1,7 @@
 # ShadowVault — Windows VSS Hot PC Imaging, Scheduling & Restore Utility
 
+> **Need step-by-step walkthroughs?** See the full **[User Guide & Recovery Scenarios (`docs/HELP.md`)](docs/HELP.md)** covering hot backups, incremental chains, Rescue USB creation, bare-metal blank-SSD recovery, dissimilar hardware prep, and BitLocker troubleshooting.
+
 ShadowVault is a native Windows PC disk/volume imaging application powered by the **Windows Volume Shadow Copy Service (VSS)**. It lets you capture live ("hot") point-in-time volume images of your running Windows system or data drives to another drive, automate recurring backups with **Windows Task Scheduler**, verify archive integrity, and restore volumes or extract flat `.img` files.
 
 ## Features
