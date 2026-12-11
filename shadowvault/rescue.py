@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -127,12 +128,15 @@ def generate_startnet_cmd() -> str:
         "echo   Initializing storage, USB, and BitLocker services...\r\n"
         "echo ============================================================\r\n"
         "wpeinit\r\n"
-        "if exist X:\\ShadowVault\\python\\python.exe (\r\n"
+        "if exist X:\\ShadowVault\\ShadowVault.exe (\r\n"
+        "  echo Launching ShadowVault Rescue UI...\r\n"
+        "  start \"ShadowVault\" /wait X:\\ShadowVault\\ShadowVault.exe gui\r\n"
+        ") else if exist X:\\ShadowVault\\python\\python.exe (\r\n"
         "  set PYTHONPATH=X:\\ShadowVault\r\n"
         "  X:\\ShadowVault\\python\\python.exe -m shadowvault rescue-shell\r\n"
         ") else (\r\n"
-        "  echo [ShadowVault] Portable Python runtime not found in X:\\ShadowVault\\python.\r\n"
-        "  echo Place portable Python on the USB or run ShadowVault manually.\r\n"
+        "  echo [ShadowVault] Neither ShadowVault.exe nor portable Python was found in X:\\ShadowVault.\r\n"
+        "  echo Build ShadowVault.exe via build_exe.ps1 or select a Portable Python Dir when creating the USB.\r\n"
         ")\r\n"
         "cmd.exe\r\n"
     )
@@ -198,6 +202,22 @@ class RescueMediaBuilder:
                 )
 
         return sources
+
+    def find_standalone_exe(self) -> Optional[Path]:
+        """Locate standalone `ShadowVault.exe` to embed directly into WinPE boot.wim."""
+        if getattr(sys, "frozen", False):
+            exe = Path(sys.executable)
+            if exe.exists() and exe.suffix.lower() == ".exe":
+                return exe
+        candidates = [
+            self.project_root / "dist" / "ShadowVault.exe",
+            Path.cwd() / "dist" / "ShadowVault.exe",
+            self.project_root / "ShadowVault.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
 
     def find_boot_sdi(self) -> Optional[Path]:
         """Locate Windows `boot.sdi` required for WinPE/WinRE RAMDisk booting."""
@@ -400,10 +420,25 @@ class RescueMediaBuilder:
                             "Warning: Some drivers were skipped by DISM (normal for non-WinPE drivers)."
                         )
 
-                sv_dest = mount_dir / "ShadowVault" / "shadowvault"
+                # Increase WinPE RAMDisk scratch space to 256 MB so standalone ShadowVault.exe unpacks cleanly
+                _log("Setting WinPE RAMDisk scratch space to 256 MB...", 54.0)
+                self._runner(
+                    ["dism", f"/Image:{mount_dir}", "/Set-ScratchSpace:256"],
+                    timeout=60,
+                )
+
+                # Prefer embedding standalone ShadowVault.exe (zero Python setup needed in WinPE)
+                standalone_exe = self.find_standalone_exe()
+                sv_root = mount_dir / "ShadowVault"
+                sv_root.mkdir(parents=True, exist_ok=True)
+                if standalone_exe is not None:
+                    _log(f"Embedding standalone {standalone_exe.name} into boot.wim...", 58.0)
+                    shutil.copy2(standalone_exe, sv_root / "ShadowVault.exe")
+
+                sv_dest = sv_root / "shadowvault"
                 sv_src = self.project_root / "shadowvault"
-                _log("Embedding ShadowVault rescue modules into boot.wim...", 58.0)
                 if sv_src.exists():
+                    _log("Embedding ShadowVault rescue modules into boot.wim...", 60.0)
                     shutil.copytree(
                         sv_src,
                         sv_dest,
@@ -412,10 +447,10 @@ class RescueMediaBuilder:
                     )
 
                 if python_runtime_dir and Path(python_runtime_dir).exists():
-                    _log(f"Bundling portable Python runtime from {python_runtime_dir}...", 62.0)
+                    _log(f"Bundling portable Python runtime from {python_runtime_dir}...", 63.0)
                     shutil.copytree(
                         Path(python_runtime_dir),
-                        mount_dir / "ShadowVault" / "python",
+                        sv_root / "python",
                         dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "test", "tests"),
                     )

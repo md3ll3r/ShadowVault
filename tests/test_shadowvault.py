@@ -606,7 +606,9 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
         large_dp = build_usb_diskpart_script(2, 64 * 1024 ** 3, boot_letter="S", data_letter="T")
         self.assertIn("size=2048", large_dp)
         self.assertIn("format fs=ntfs", large_dp)
-        self.assertIn("rescue-shell", generate_startnet_cmd())
+        startnet = generate_startnet_cmd()
+        self.assertIn("ShadowVault.exe", startnet)
+        self.assertIn("rescue-shell", startnet)
 
     def test_dism_cleanup_discards_on_failure(self) -> None:
         dism_calls = []
