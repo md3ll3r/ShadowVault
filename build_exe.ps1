@@ -8,13 +8,15 @@ if ($LASTEXITCODE -ne 0) {
     python -m pip install --upgrade pyinstaller
 }
 
-Write-Host "Building standalone ShadowVault.exe (UAC elevated, windowed GUI + CLI)..."
+Write-Host "Building standalone ShadowVault.exe (UAC elevated, custom icon, windowed GUI + CLI)..."
 python -m PyInstaller `
     --noconfirm `
     --clean `
     --onefile `
     --windowed `
     --uac-admin `
+    --icon assets\shadowvault.ico `
+    --add-data "assets\shadowvault.ico;assets" `
     --name ShadowVault `
     --hidden-import compression.zstd `
     entry_point.py

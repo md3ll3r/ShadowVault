@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import threading
 import time
 import tkinter as tk
@@ -80,6 +81,7 @@ class ShadowVaultApp(tk.Tk):
         self.geometry("1040x720")
         self.minsize(920, 640)
         self.configure(bg=BG_MAIN)
+        self._apply_window_icon()
 
         self.vss = VSSManager()
         self.bitlocker = BitLockerManager()
@@ -104,6 +106,20 @@ class ShadowVaultApp(tk.Tk):
         self._refresh_history()
 
     # ------------------------------------------------------------------ Styling
+    def _apply_window_icon(self) -> None:
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "assets" / "shadowvault.ico")
+        candidates.append(Path(__file__).resolve().parent.parent / "assets" / "shadowvault.ico")
+        for ico in candidates:
+            if ico.exists():
+                try:
+                    self.iconbitmap(default=str(ico))
+                except Exception:
+                    pass
+                break
+
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
         style.theme_use("clam")
