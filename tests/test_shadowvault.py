@@ -608,7 +608,8 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
         self.assertIn("format fs=ntfs", large_dp)
         startnet = generate_startnet_cmd()
         self.assertIn("ShadowVault.exe", startnet)
-        self.assertIn("ShadowVault.exe gui", startnet)
+        self.assertIn('start "" /wait X:\\ShadowVault\\ShadowVault.exe gui', startnet)
+        self.assertIn('start "" /wait X:\\ShadowVault\\ShadowVault.exe rescue-shell', startnet)
         self.assertIn("GUI startup failed; opening the rescue console.", startnet)
         self.assertIn("rescue-shell", startnet)
 
