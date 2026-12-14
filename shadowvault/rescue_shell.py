@@ -49,7 +49,7 @@ def run_rescue_shell() -> int:
             "  [5] Bare-Metal Restore to a Blank Physical Disk (.svimg or .svdisk)\n"
             "  [6] Dissimilar Hardware Prep (Inject Drivers + Storage Hive Fix)\n"
             "  [7] Repair Windows Bootloader (bcdboot)\n"
-            "  [8] Launch Desktop GUI (if available)\n"
+            "  [8] Reboot PC (wpeutil reboot)\n"
             "  [9] Open Command Prompt (cmd.exe)\n"
             "  [0] Exit\n"
         )
@@ -156,9 +156,13 @@ def run_rescue_shell() -> int:
                 print(out)
 
             elif choice == "8":
-                from .gui import launch_gui
-
-                launch_gui()
+                if os.name == "nt":
+                    if is_winpe():
+                        subprocess.call(["wpeutil", "reboot"])
+                    else:
+                        print("Not in WinPE; skipping wpeutil reboot.")
+                else:
+                    print("Reboot is only available in Windows PE.")
 
             elif choice == "9":
                 if os.name == "nt":

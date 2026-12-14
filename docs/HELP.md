@@ -123,15 +123,17 @@ python -m shadowvault backup-disk --disk 1 --dest D:\Backups --compression zstd-
 
 ---
 
-## 6. Scenario 5: Build a Bootable WinPE / WinRE Rescue USB
+## 6. Scenario 5: Build a Bootable WinPE / WinRE Rescue USB (Ventoy Recommended)
 
-Build this **before** an emergency happens! It boots into RAM (`X:\`) so your `C:` drive is offline and unlocked for OS restoration.
+Build this **before** an emergency happens! It boots into RAM (`X:\`) and launches the Tkinter-free **ShadowVault Rescue Console** (`ShadowVaultRescue.exe`), so your `C:` drive is offline and unlocked for OS restoration.
 
-### Prerequisites
-- A removable USB flash drive (**≥ 4 GB**; if **> 32 GB**, ShadowVault creates a 2 GB FAT32 boot partition + an NTFS data partition so you can store `.svimg` backups on the same USB).
-- *(Optional)* To run ShadowVault inside WinPE without needing Python installed on the USB, download the **Windows Embeddable Python** zip from python.org, extract it to a folder, and point **Portable Python Dir** to it.
+### Option A: Ventoy USB (Recommended — Easiest & Most Reliable Across Laptops)
+1. Install [Ventoy](https://www.ventoy.net/) onto your USB drive and download Ventoy's `ventoy_wimboot.img` plugin into the `\ventoy\` folder on the USB drive (enables native `.wim` booting).
+2. In ShadowVault, open the **Rescue USB (WinPE)** tab and click **Export Rescue .wim (For Ventoy)...**.
+3. Save `ShadowVault_Rescue.wim` (leave **Export & inject host NVMe/storage/USB drivers** checked).
+4. Copy `ShadowVault_Rescue.wim` (and your `.svimg` backups!) directly onto the Ventoy USB drive and boot from it.
 
-### GUI Steps
+### Option B: Direct Dedicated Rescue USB
 1. Open the **Rescue USB (WinPE)** tab and click **Refresh USB & WinRE**.
 2. Confirm a base image was detected (built-in **WinRE `winre.wim`** is preferred because it includes **BitLocker `manage-bde`** natively).
 3. *(Recommended)* Click **View BitLocker Recovery Key (Before Building)** and save your 48-digit key offline (not on the USB).

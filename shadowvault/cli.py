@@ -164,6 +164,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rsc_usb.add_argument("--no-drivers", action="store_true", help="Skip exporting/injecting host drivers")
     p_rsc_usb.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
 
+    p_rsc_wim = rsc_sub.add_parser("build-wim", help="Export a standalone ShadowVault_Rescue.wim for Ventoy")
+    p_rsc_wim.add_argument("--output", required=True, help="Output path, e.g. D:\\ShadowVault_Rescue.wim")
+    p_rsc_wim.add_argument("--python-dir", default=None, help="Optional portable Python directory to embed")
+    p_rsc_wim.add_argument("--no-drivers", action="store_true", help="Skip exporting/injecting host drivers")
+
     sub.add_parser("rescue-shell", help="Launch interactive WinPE Rescue Restore & BitLocker console")
 
     p_rd = sub.add_parser("hardware-prep", help="Prepare a restored offline Windows volume for dissimilar hardware")
@@ -478,6 +483,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     progress_cb=print,
                 )
                 print(msg)
+                return 0
+            if args.rescue_cmd == "build-wim":
+                out = builder.build_rescue_wim_for_ventoy(
+                    Path(args.output),
+                    inject_host_drivers=not args.no_drivers,
+                    python_runtime_dir=Path(args.python_dir) if args.python_dir else None,
+                    progress_cb=print,
+                )
+                print(f"Ventoy Rescue WIM ready: {out}")
                 return 0
 
         if cmd == "rescue-shell":

@@ -123,20 +123,23 @@ def generate_startnet_cmd() -> str:
     """Generate WinPE `startnet.cmd` to initialize hardware and launch ShadowVault Rescue."""
     return (
         "@echo off\r\n"
+        "title ShadowVault Rescue Environment\r\n"
         "echo ============================================================\r\n"
         "echo   ShadowVault Rescue Environment (WinRE / WinPE)\r\n"
         "echo   Initializing storage, USB, and BitLocker services...\r\n"
         "echo ============================================================\r\n"
         "wpeinit\r\n"
-        "if exist X:\\ShadowVault\\ShadowVault.exe (\r\n"
-        "  echo Launching ShadowVault Rescue UI...\r\n"
-        "  start \"ShadowVault\" /wait X:\\ShadowVault\\ShadowVault.exe gui\r\n"
+        "if exist X:\\ShadowVault\\ShadowVaultRescue.exe (\r\n"
+        "  X:\\ShadowVault\\ShadowVaultRescue.exe\r\n"
         ") else if exist X:\\ShadowVault\\python\\python.exe (\r\n"
         "  set PYTHONPATH=X:\\ShadowVault\r\n"
         "  X:\\ShadowVault\\python\\python.exe -m shadowvault rescue-shell\r\n"
+        ") else if exist X:\\ShadowVault\\ShadowVault.exe (\r\n"
+        "  echo Launching ShadowVault UI...\r\n"
+        "  start \"ShadowVault\" /wait X:\\ShadowVault\\ShadowVault.exe gui\r\n"
         ") else (\r\n"
-        "  echo [ShadowVault] Neither ShadowVault.exe nor portable Python was found in X:\\ShadowVault.\r\n"
-        "  echo Build ShadowVault.exe via build_exe.ps1 or select a Portable Python Dir when creating the USB.\r\n"
+        "  echo [ShadowVault] ShadowVaultRescue.exe was not found in X:\\ShadowVault.\r\n"
+        "  echo Run build_exe.ps1 first to generate dist\\ShadowVaultRescue.exe.\r\n"
         ")\r\n"
         "cmd.exe\r\n"
     )
@@ -202,6 +205,24 @@ class RescueMediaBuilder:
                 )
 
         return sources
+
+    def find_rescue_exe(self) -> Optional[Path]:
+        """Locate Tkinter-free console `ShadowVaultRescue.exe` for WinPE/WinRE."""
+        candidates: List[Path] = []
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.append(exe_dir / "ShadowVaultRescue.exe")
+        candidates.extend(
+            [
+                self.project_root / "dist" / "ShadowVaultRescue.exe",
+                Path.cwd() / "dist" / "ShadowVaultRescue.exe",
+                self.project_root / "ShadowVaultRescue.exe",
+            ]
+        )
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
 
     def find_standalone_exe(self) -> Optional[Path]:
         """Locate standalone `ShadowVault.exe` to embed directly into WinPE boot.wim."""
@@ -431,11 +452,15 @@ class RescueMediaBuilder:
                     timeout=60,
                 )
 
-                # Prefer embedding standalone ShadowVault.exe (zero Python setup needed in WinPE)
+                # Embed Tkinter-free console ShadowVaultRescue.exe first (most reliable in WinRE)
+                rescue_exe = self.find_rescue_exe()
                 standalone_exe = self.find_standalone_exe()
                 sv_root = mount_dir / "ShadowVault"
                 sv_root.mkdir(parents=True, exist_ok=True)
-                if standalone_exe is not None:
+                if rescue_exe is not None:
+                    _log(f"Embedding Tkinter-free console {rescue_exe.name} into boot.wim...", 58.0)
+                    shutil.copy2(rescue_exe, sv_root / "ShadowVaultRescue.exe")
+                elif standalone_exe is not None:
                     _log(f"Embedding standalone {standalone_exe.name} into boot.wim...", 58.0)
                     shutil.copy2(standalone_exe, sv_root / "ShadowVault.exe")
 
@@ -483,6 +508,49 @@ class RescueMediaBuilder:
                     )
 
         return dest_wim
+
+    def build_rescue_wim_for_ventoy(
+        self,
+        output_wim: Path,
+        *,
+        source_wim: Optional[str] = None,
+        inject_host_drivers: bool = True,
+        python_runtime_dir: Optional[Path] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        percent_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> Path:
+        """Build a standalone bootable `ShadowVault_Rescue.wim` ready to copy onto a Ventoy USB."""
+        if self._runner == _default_run and not is_admin():
+            raise RescueBuildError(
+                "Administrator privileges are required to build ShadowVault_Rescue.wim with DISM."
+            )
+
+        if not source_wim:
+            sources = self.find_boot_image_sources()
+            if not sources:
+                raise RescueBuildError(
+                    "No WinRE (winre.wim) or Windows ADK (winpe.wim) image found on this PC."
+                )
+            source_wim = sources[0].path
+
+        out_path = Path(output_wim)
+        self.customize_boot_wim(
+            source_wim,
+            out_path,
+            inject_host_drivers=inject_host_drivers,
+            python_runtime_dir=python_runtime_dir,
+            progress_cb=progress_cb,
+            percent_cb=lambda pct, msg: percent_cb(min(98.0, pct * 1.35), msg) if percent_cb else None,
+        )
+        final_msg = (
+            f"Ventoy Rescue WIM ready: {out_path}\n"
+            "Copy this .wim file onto your Ventoy USB drive (with ventoy_wimboot.img in \\ventoy\\) and boot!"
+        )
+        if progress_cb:
+            progress_cb(final_msg)
+        if percent_cb:
+            percent_cb(100.0, f"Ventoy Rescue WIM ready: {out_path.name}")
+        return out_path
 
     def build_rescue_usb(
         self,

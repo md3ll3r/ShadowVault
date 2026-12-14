@@ -1041,8 +1041,12 @@ class ShadowVaultApp(tk.Tk):
 
         btn_row = ttk.Frame(usb_card, style="Card.TFrame")
         btn_row.pack(fill="x")
+        self.btn_build_wim = ttk.Button(
+            btn_row, text="Export Rescue .wim (For Ventoy)...", style="Accent.TButton", command=self._start_build_ventoy_wim
+        )
+        self.btn_build_wim.pack(side="left", padx=(0, 8))
         self.btn_build_usb = ttk.Button(
-            btn_row, text="Build Bootable Rescue USB", style="Accent.TButton", command=self._start_build_rescue_usb
+            btn_row, text="Build Bootable Rescue USB", style="Secondary.TButton", command=self._start_build_rescue_usb
         )
         self.btn_build_usb.pack(side="left", padx=(0, 8))
         ttk.Button(
@@ -1108,6 +1112,54 @@ class ShadowVaultApp(tk.Tk):
         else:
             self.rescue_usb_var.set("No removable USB disks detected")
 
+    def _start_build_ventoy_wim(self) -> None:
+        if self._worker_busy:
+            messagebox.showinfo("Busy", "Another operation is currently running.")
+            return
+        out_wim = filedialog.asksaveasfilename(
+            title="Save Bootable ShadowVault Rescue WIM (For Ventoy)",
+            initialfile="ShadowVault_Rescue.wim",
+            defaultextension=".wim",
+            filetypes=[("Windows Imaging Format (Ventoy)", "*.wim")],
+        )
+        if not out_wim:
+            return
+
+        py_dir = self.rescue_py_var.get().strip()
+        inject_drv = bool(self.rescue_drivers_var.get())
+
+        self._worker_busy = True
+        self._rescue_start_time = time.monotonic()
+        self.btn_build_usb.config(state="disabled")
+        self.btn_build_wim.config(state="disabled")
+        self.rescue_progress["value"] = 0
+        self.rescue_status_var.set("0% — Building ShadowVault_Rescue.wim for Ventoy...")
+        self.rescue_elapsed_var.set("Elapsed: 00:00")
+        self._tick_rescue_timer()
+        self._append_log(self.rescue_log, f"Building Ventoy Rescue WIM -> {out_wim} ...")
+
+        def _worker():
+            try:
+                out_path = self.rescue_builder.build_rescue_wim_for_ventoy(
+                    Path(out_wim),
+                    inject_host_drivers=inject_drv,
+                    python_runtime_dir=Path(py_dir) if py_dir else None,
+                    progress_cb=lambda m: self.after(0, self._append_log, self.rescue_log, m),
+                    percent_cb=lambda pct, m: self.after(0, self._on_rescue_progress, pct, m),
+                )
+                msg = (
+                    f"Built {out_path} successfully!\n\n"
+                    "To boot with Ventoy:\n"
+                    "1. Copy ShadowVault_Rescue.wim onto your Ventoy USB drive.\n"
+                    "2. Ensure Ventoy's ventoy_wimboot.img plugin is in \\ventoy\\ on the USB.\n"
+                    "3. Boot from the Ventoy USB and select ShadowVault_Rescue.wim."
+                )
+                self.after(0, self._on_rescue_done, msg, None)
+            except Exception as exc:
+                self.after(0, self._on_rescue_done, "", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _start_build_rescue_usb(self) -> None:
         if self._worker_busy:
             messagebox.showinfo("Busy", "Another operation is currently running.")
@@ -1136,6 +1188,7 @@ class ShadowVaultApp(tk.Tk):
         self._worker_busy = True
         self._rescue_start_time = time.monotonic()
         self.btn_build_usb.config(state="disabled")
+        self.btn_build_wim.config(state="disabled")
         self.rescue_progress["value"] = 0
         self.rescue_status_var.set("0% — Starting Rescue USB build...")
         self.rescue_elapsed_var.set("Elapsed: 00:00")
@@ -1172,6 +1225,7 @@ class ShadowVaultApp(tk.Tk):
         self._worker_busy = False
         self._rescue_start_time = None
         self.btn_build_usb.config(state="normal")
+        self.btn_build_wim.config(state="normal")
         if err:
             self.rescue_status_var.set(f"Failed: {err}")
             self._append_log(self.rescue_log, f"ERROR: {err}")

@@ -1,4 +1,6 @@
-# Build standalone Windows ShadowVault.exe using PyInstaller
+# Build standalone Windows executables using PyInstaller:
+#   1. dist\ShadowVault.exe       - Windowed UAC-elevated desktop GUI (Windows 10/11)
+#   2. dist\ShadowVaultRescue.exe - Tkinter-free console Rescue Shell (WinPE / WinRE / Ventoy)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -8,7 +10,25 @@ if ($LASTEXITCODE -ne 0) {
     python -m pip install --upgrade pyinstaller
 }
 
-Write-Host "Building standalone ShadowVault.exe (UAC elevated, custom icon, windowed GUI + CLI)..."
+Write-Host "1/2 Building Tkinter-free console ShadowVaultRescue.exe (for WinPE / WinRE / Ventoy)..."
+python -m PyInstaller `
+    --noconfirm `
+    --clean `
+    --onefile `
+    --console `
+    --exclude-module tkinter `
+    --exclude-module _tkinter `
+    --exclude-module tcl `
+    --exclude-module tk `
+    --name ShadowVaultRescue `
+    --hidden-import compression.zstd `
+    rescue_entry.py
+
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller build failed for ShadowVaultRescue.exe."
+}
+
+Write-Host "2/2 Building standalone ShadowVault.exe (UAC elevated, custom icon, windowed GUI + CLI)..."
 python -m PyInstaller `
     --noconfirm `
     --clean `
@@ -22,9 +42,9 @@ python -m PyInstaller `
     entry_point.py
 
 if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller build failed."
+    throw "PyInstaller build failed for ShadowVault.exe."
 }
 
-$exe = Join-Path $PSScriptRoot "dist\ShadowVault.exe"
-Write-Host "Built successfully: $exe"
-Get-Item $exe | Select-Object FullName, Length, LastWriteTime
+Write-Host "Built successfully:"
+Get-Item (Join-Path $PSScriptRoot "dist\ShadowVault.exe"), (Join-Path $PSScriptRoot "dist\ShadowVaultRescue.exe") |
+    Select-Object FullName, Length, LastWriteTime

@@ -607,6 +607,7 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
         self.assertIn("size=2048", large_dp)
         self.assertIn("format fs=ntfs", large_dp)
         startnet = generate_startnet_cmd()
+        self.assertIn("ShadowVaultRescue.exe", startnet)
         self.assertIn("ShadowVault.exe", startnet)
         self.assertIn("rescue-shell", startnet)
 
