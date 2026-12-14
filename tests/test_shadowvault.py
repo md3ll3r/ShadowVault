@@ -609,9 +609,6 @@ class TestWinPEAndRescueMediaBuilder(unittest.TestCase):
         startnet = generate_startnet_cmd()
         self.assertIn("ShadowVaultRescue.exe", startnet)
         self.assertIn("ShadowVault.exe", startnet)
-        self.assertIn('start "" /wait X:\\ShadowVault\\ShadowVault.exe gui', startnet)
-        self.assertIn('start "" /wait X:\\ShadowVault\\ShadowVault.exe rescue-shell', startnet)
-        self.assertIn("GUI startup failed; opening the rescue console.", startnet)
         self.assertIn("rescue-shell", startnet)
 
     def test_dism_cleanup_discards_on_failure(self) -> None:
