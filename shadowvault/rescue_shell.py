@@ -13,7 +13,7 @@ from .bitlocker import BitLockerManager
 from .config import format_bytes, format_duration
 from .disk_imager import bare_metal_restore, list_physical_disks
 from .drives import list_drives
-from .imager import ImageProgress, verify_image
+from .imager import ImageManifest, ImageProgress, manifest_path_for, verify_image
 from .hardware_prep import HardwarePrepManager
 from .restore import restore_to_volume
 from .winpe import is_winpe, repair_bootloader
@@ -27,6 +27,107 @@ def _print_progress(p: ImageProgress) -> None:
         f"{speed:5.1f} MiB/s | Elapsed {format_duration(p.elapsed_seconds)} | ETA {format_duration(p.eta_seconds)}   "
     )
     sys.stdout.flush()
+
+
+def _scan_backups(include_bundles: bool = False) -> list[Path]:
+    """Scan mounted drives (root + 2 levels deep) for `.svimg` (and optionally `.svdisk`) backups."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for d in list_drives():
+        root = Path(d.root_path)
+        if not root.exists():
+            continue
+        # Check root and immediate subdirectories (e.g. G:\, G:\Backups\, G:\ShadowVault\)
+        search_dirs = [root]
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and not child.name.startswith("$") and child.name.lower() not in (
+                    "windows", "program files", "program files (x86)", "programdata", "system volume information"
+                ):
+                    if include_bundles and child.name.lower().endswith(".svdisk"):
+                        rp = child.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            found.append(child)
+                    else:
+                        search_dirs.append(child)
+        except OSError:
+            pass
+
+        for sdir in search_dirs:
+            try:
+                for p in sdir.glob("*.svimg"):
+                    if p.is_file():
+                        rp = p.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            found.append(p)
+                if include_bundles:
+                    for b in sdir.glob("*.svdisk"):
+                        if b.is_dir():
+                            rp = b.resolve()
+                            if rp not in seen:
+                                seen.add(rp)
+                                found.append(b)
+            except OSError:
+                continue
+    return sorted(found, key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+
+
+def _prompt_backup_path(*, include_bundles: bool = False) -> Optional[Path]:
+    """Let the user pick a discovered `.svimg`/`.svdisk` by number or enter a path manually."""
+    print("\nScanning mounted drives for ShadowVault backups...")
+    backups = _scan_backups(include_bundles=include_bundles)
+    if backups:
+        for i, p in enumerate(backups, 1):
+            if p.is_dir():
+                print(f"  [{i}] {p}  (Whole-Disk Bundle)")
+            else:
+                size_str = format_bytes(p.stat().st_size)
+                extra = ""
+                mpath = manifest_path_for(p)
+                if mpath.exists():
+                    try:
+                        m = ImageManifest.from_file(p)
+                        extra = f", {m.backup_type.upper()}, src {m.source_drive}"
+                    except Exception:
+                        pass
+                print(f"  [{i}] {p}  ({size_str}{extra})")
+        print("  [M] Enter full path manually")
+        sel = input("Select backup number (or M) [1]: ").strip() or "1"
+        if sel.upper() != "M":
+            try:
+                idx = int(sel) - 1
+                if 0 <= idx < len(backups):
+                    return backups[idx]
+            except ValueError:
+                pass
+            print("Invalid selection.")
+            return None
+    else:
+        print("  No .svimg backups auto-detected in drive roots/subfolders.")
+
+    raw = input("Full path to .svimg file (e.g. G:\\Backups\\C_OS_full_....svimg): ").strip().strip('"')
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_dir() and not (include_bundles and p.name.lower().endswith(".svdisk")):
+        sub_imgs = sorted(p.glob("*.svimg"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if not sub_imgs:
+            print(f"No .svimg files found inside {p}.")
+            return None
+        print(f"\nFound {len(sub_imgs)} backup(s) in {p}:")
+        for i, f in enumerate(sub_imgs, 1):
+            print(f"  [{i}] {f.name} ({format_bytes(f.stat().st_size)})")
+        pick = input("Select number [1]: ").strip() or "1"
+        try:
+            idx = int(pick) - 1
+            if 0 <= idx < len(sub_imgs):
+                return sub_imgs[idx]
+        except ValueError:
+            pass
+        return None
+    return p
 
 
 def run_rescue_shell() -> int:
@@ -79,12 +180,16 @@ def run_rescue_shell() -> int:
                 print(out)
 
             elif choice == "3":
-                img = input("Path to .svimg file: ").strip().strip('"')
-                _, msg, _ = verify_image(Path(img), progress_cb=_print_progress)
+                img_path = _prompt_backup_path(include_bundles=False)
+                if not img_path:
+                    continue
+                _, msg, _ = verify_image(img_path, progress_cb=_print_progress)
                 print(f"\n{msg}")
 
             elif choice == "4":
-                img = input("Path to .svimg file: ").strip().strip('"')
+                img_path = _prompt_backup_path(include_bundles=False)
+                if not img_path:
+                    continue
                 tgt = input("Target drive letter to overwrite (e.g. C: in WinPE, E: in Windows): ").strip()
                 dry = input("Dry-run simulation only? [y/N]: ").strip().lower() == "y"
                 rep = input("Run Windows bootloader repair (bcdboot) after restore? [Y/n]: ").strip().lower() != "n"
@@ -94,7 +199,7 @@ def run_rescue_shell() -> int:
                         print("Restore cancelled.")
                         continue
                 res = restore_to_volume(
-                    Path(img),
+                    img_path,
                     tgt,
                     verify_first=True,
                     dry_run=dry,
@@ -111,7 +216,9 @@ def run_rescue_shell() -> int:
                 print("\nPhysical Disks:")
                 for d in disks:
                     print(f"  {d.display_name}")
-                src = input("Path to .svimg file OR .svdisk folder: ").strip().strip('"')
+                src_path = _prompt_backup_path(include_bundles=True)
+                if not src_path:
+                    continue
                 disk_num = int(input("Target blank Physical Disk number (e.g. 0 or 1): ").strip())
                 dry = input("Dry-run preview only (do not wipe disk)? [y/N]: ").strip().lower() == "y"
                 if not dry:
@@ -120,7 +227,7 @@ def run_rescue_shell() -> int:
                         print("Bare-metal restore cancelled.")
                         continue
                 msg = bare_metal_restore(
-                    Path(src),
+                    src_path,
                     disk_num,
                     dry_run=dry,
                     repair_boot=True,

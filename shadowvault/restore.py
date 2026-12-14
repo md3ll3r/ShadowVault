@@ -172,9 +172,17 @@ def validate_restore_target(
     image_path: Path, target_drive: str, *, allow_dry_run: bool = False
 ) -> ImageManifest:
     """Validate that restoring `image_path` to `target_drive` is safe."""
-    image_path = Path(image_path)
+    image_path = Path(str(image_path).strip().strip('"'))
     if not image_path.exists():
         raise RestoreError(f"Image file does not exist: {image_path}")
+    if image_path.is_dir():
+        found = sorted(image_path.glob("*.svimg"))
+        hint = (
+            f" Found {len(found)} .svimg file(s) there, e.g. {found[0]}"
+            if found
+            else " Please provide the full path to a .svimg file (not a drive letter or folder)."
+        )
+        raise RestoreError(f"Expected a .svimg file, but got a folder/drive: {image_path}.{hint}")
 
     target = normalize_drive_letter(target_drive)
     sys_drive = get_system_drive()

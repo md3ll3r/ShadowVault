@@ -396,6 +396,10 @@ class TestSafetyGuardrails(unittest.TestCase):
             sys_drive = get_system_drive()
             with self.assertRaises(RestoreError):
                 validate_restore_target(img, sys_drive, allow_dry_run=False)
+            # Passing a directory instead of a .svimg file must give a clear error
+            with self.assertRaises(RestoreError) as ctx:
+                validate_restore_target(Path(td), "Z:", allow_dry_run=True)
+            self.assertIn("Expected a .svimg file", str(ctx.exception))
 
 
 class TestVSSManagerLifecycle(unittest.TestCase):
